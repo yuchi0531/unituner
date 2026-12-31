@@ -2144,10 +2144,10 @@ struct PassSummary {
 ///   `partial: false` makes the whole scan a no-op: the cached services are
 ///   restored and no tuner is touched. There is no expiry; only a fingerprint
 ///   change or a manual re-scan replaces it.
-/// * A matching cache with `partial: true` is restored but the scan still runs:
-///   the restored records stay in the table (upserts only) and busy channels
-///   are retried. This lets a previous boot that gave up (or shut down) never
-///   hide its unscanned channels forever.
+/// * A matching cache with `partial: true` is merged into the table (upsert,
+///   never cleared) but the scan still runs: every enabled channel is scanned
+///   again and the busy ones are retried. This lets a previous boot that gave up
+///   (or shut down) never hide its unscanned channels forever.
 /// * Each channel runs through [`scan_channel`] at [`SCAN_PRIORITY`], so a user
 ///   request always wins and a busy tuner is skipped rather than preempted.
 /// * The per-channel budget is `server.scan_channel_timeout_secs`
@@ -2160,10 +2160,11 @@ struct PassSummary {
 /// * The cache is written after the first pass that either found a service or
 ///   had nothing left to retry. While a retry is pending the snapshot is marked
 ///   `partial: true`; once nothing is left to retry it is rewritten with
-///   `partial: false`. Later retry passes rewrite it only when the table
-///   actually changed. A pass interrupted by shutdown or a dropped progress
-///   receiver never writes. After [`STARTUP_RETRY_LIMIT`] retry passes the scan
-///   gives up, keeps the partial cache and returns.
+///   `partial: false`, even when the table did not change. Later retry passes
+///   rewrite it only when the table actually changed. A pass interrupted by
+///   shutdown or a dropped progress receiver never writes. After
+///   [`STARTUP_RETRY_LIMIT`] retry passes the scan gives up, keeps the partial
+///   cache and returns.
 ///
 /// The task owns no processes: [`scan_channel`] releases each session before
 /// returning, and the shutdown signal is observed before every channel.
@@ -2205,9 +2206,13 @@ pub async fn startup_scan_with(
             if cache.version == SERVICE_CACHE_VERSION && cache.fingerprint == fingerprint =>
         {
             // A partial cache (a previous boot had busy channels, or gave up)
-            // is restored but never skips the scan: busy channels must get
-            // another chance. The restored records are kept (upsert only).
-            table.restore(cache.services);
+            // is merged into the table but never skips the scan: every enabled
+            // channel is scanned again and busy channels get another chance.
+            // `upsert` (not `restore`) so a record a concurrent manual re-scan
+            // already put in the table is kept.
+            for record in cache.services {
+                table.upsert(record);
+            }
             tracing::info!(
                 services = table.len(),
                 "startup scan: partial service cache restored, scanning continues"
@@ -2251,6 +2256,8 @@ pub async fn startup_scan_with(
     let mut pass = 0usize;
     let mut retries_done = 0usize;
     let mut cache_written = false;
+    // `partial` of the last snapshot written, so the final pass can clear it.
+    let mut cache_partial = false;
     loop {
         if stopped(&shutdown) {
             tracing::info!(pass, "startup scan stopped");
@@ -2294,11 +2301,16 @@ pub async fn startup_scan_with(
         // tuner is missing must be re-probed on the next boot, not remembered
         // as empty forever.
         let partial = !retry.is_empty();
+        // A partial snapshot must be cleared once the retries are done, even
+        // when the table did not change: otherwise the last `partial: true`
+        // file survives and every boot would rescan.
+        let clearing_partial = retry.is_empty() && cache_partial;
         let should_write = if cache_written {
-            summary.found > 0 && before != table.snapshot()
+            (summary.found > 0 && before != table.snapshot()) || clearing_partial
         } else {
             summary.found > 0 || (retry.is_empty() && summary.hard_failures == 0)
         };
+        let mut wrote_this_pass = false;
         if should_write {
             // Drop records of channels that are no longer enabled. Busy or
             // no-signal channels are still enabled, so their records survive.
@@ -2306,8 +2318,11 @@ pub async fn startup_scan_with(
             match write_service_cache_with_partial(&config_dir, &fingerprint, table, partial) {
                 Ok(()) => {
                     cache_written = true;
+                    cache_partial = partial;
+                    wrote_this_pass = true;
                     tracing::info!(
                         services = table.len(),
+                        partial,
                         "service cache written to {}",
                         config_dir.join(SERVICE_CACHE_FILE).display()
                     );
@@ -2327,12 +2342,16 @@ pub async fn startup_scan_with(
 
         if retries_done >= STARTUP_RETRY_LIMIT {
             // A tuner held for hours keeps these channels busy: stop retrying
-            // and leave the partial cache (written above) for the next boot.
-            retain_enabled_channels(table, &config);
-            if let Err(error) =
-                write_service_cache_with_partial(&config_dir, &fingerprint, table, true)
-            {
-                tracing::warn!(%error, "failed to write services.json");
+            // and leave the partial cache for the next boot. A snapshot just
+            // written above already says `partial: true`; writing it again
+            // would be the same contents and a second retain.
+            if !wrote_this_pass && !(table.is_empty() && summary.hard_failures > 0) {
+                retain_enabled_channels(table, &config);
+                if let Err(error) =
+                    write_service_cache_with_partial(&config_dir, &fingerprint, table, true)
+                {
+                    tracing::warn!(%error, "failed to write services.json");
+                }
             }
             tracing::info!(
                 pass,

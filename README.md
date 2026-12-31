@@ -193,7 +193,7 @@ types:
 ```
 
 - `version` は現在 `1`。未知のバージョン・破損 JSON・欠落は警告して通常スキャンにフォールバックし、成功後に上書きする。起動は失敗しない。
-- `partial` は再試行が残ったまま書いたかどうか（既定 `false`、旧ファイルに無ければ `false` 扱い）。`true` なら起動時にキャッシュを復元しつつスキャンを続行する。`false` なら起動時にスキャンをスキップする。
+- `partial` は再試行が残ったまま書いたかどうか（既定 `false`、旧ファイルに無ければ `false` 扱い）。`true` なら起動時に既存レコードへ upsert しつつスキャンを続行する（有効な全チャンネルを再スキャン）。`false` なら起動時にスキャンをスキップする。
 - `fingerprint` は**有効な** `channels.yml` エントリ（`type` / `channel` / `extra-args` / `routes` と route ごとの上書き）を `(type, channel)` 順に正規化して FNV-1a 64 でハッシュしたもの。`disabled` エントリと `tuners.yml` は含まない。
 - チャンネルの追加・削除・disable、`routes` / `extra-args` の変更はフィンガープリントを変え、次回起動時に自動再スキャンする。放送再編でサービス名/SID だけが変わった場合は自動検出されない。
 - **無期限キャッシュ**。時間では失効しない。フィンガープリント変更か、web UI の **Re-scan** ボタン（`POST /webui/api/services/scan`）でだけ置き換わる。`partial: false` の有効なキャッシュがある再起動では、前回 busy だったチャンネルの再試行は行わない。`partial: true` のキャッシュは復元してスキャンを続行する。
@@ -434,10 +434,10 @@ Found 1 channels for 24
 - 有効なチューナーが複数ある type では、その台数を上限に並列でスキャンする（1 台なら従来どおり直列）。busy / 奪取されたチャンネルはそのパスを塞がず、再試行キューに回る。
 - PAT・PMT・SDT-actual・NIT-actual が揃ったチャンネルは、`scan_channel_timeout_secs`（既定 60 秒）の予算を待たずに終了する（SPEC §8.1）。
 - busy / 利用者に奪取されたチャンネルだけを 30 秒 → 60 秒 → 120 秒 → 240 秒 → 300 秒（上限）の backoff で再試行する。無信号・チューナー不在（`no tuner for type`）・起動失敗（`tuner failed to start`）は再試行しない（待っても状態が変わらず spin するだけ）。
-- 再試行パスは `STARTUP_RETRY_LIMIT`（10 回）で打ち切り、partial キャッシュ（`partial: true`）を書いて `startup scan giving up` を info で出して終了する。このキャッシュは次回起動で復元されるがスキップされず、スキャンが続行する。
+- busy / 奪取の再試行は最大 `STARTUP_RETRY_LIMIT`（10 回）で打ち切り、partial キャッシュ（`partial: true`）を書いて `startup scan giving up` を info で出して終了する（シャットダウン時はそのパスでキャッシュを書かずに停止する）。このキャッシュは次回起動で復元されるがスキップされず、スキャンが続行する。
 - 1 パスで 1 チャンネル以上を試し、そのすべてが `NoTuner` / `TunerFailed` / `Failed` だった場合は、そのパスの終わりに `every channel failed to start its tuner; check tuners.yml (command/device path)` を 1 回 warn する（一部だけの失敗や 0 チャンネルでは出さない）。
 - チューナーが 1 台も起動できなかった初回パスでは、空の `services.json` を「有効なキャッシュ」として書かない（次回起動時に再プローブする）。
-- 最初のパスで 1 件以上見つかった、または再試行対象が残らない場合に `services.json` を書く。再試行が残っているときは `partial: true` で書き、`retry.is_empty()` で書き直すときは `partial: false` で上書きする。以後の再試行パスは表が変わったときだけ更新する。全チャンネル busy の初回パスでは空キャッシュを書かない。
+- 最初のパスで 1 件以上見つかった、または再試行対象が残らない場合に `services.json` を書く。再試行が残っているときは `partial: true` で書き、`retry.is_empty()` で書き直すときは `partial: false` で上書きする（表が変わらなくても、最後の書き込みが `partial: true` なら書き直す）。以後の再試行パスは表が変わったときだけ更新する。全チャンネル busy の初回パスでは空キャッシュを書かない。
 - サービス表は削除しないため、失敗したチャンネルは前回の内容を保持する（ただし起動時の完了パス後、設定から消えたチャンネルのレコードは落とす）。
 - サーバのシャットダウン時に停止する。
 

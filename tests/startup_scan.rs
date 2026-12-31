@@ -15,7 +15,7 @@ use unituner::config::Config;
 use unituner::scan::{startup_scan, startup_scan_with};
 use unituner::services::{
     load_service_cache, read_service_cache, service_fingerprint, write_service_cache,
-    write_service_cache_with_partial, ServiceTable,
+    write_service_cache_with_partial, ServiceRecord, ServiceTable,
 };
 use unituner::session::{SessionManager, SessionPhase, TunerUser};
 use unituner::si::crc32_mpeg2;
@@ -1578,7 +1578,8 @@ async fn a_partial_cache_is_restored_but_the_scan_continues() {
     write_service_cache_with_partial(&fixture.path, &fingerprint, &ServiceTable::new(), true)
         .expect("write partial cache");
 
-    // Every command leaves a marker: a partial cache must not skip the scan.
+    // A marker in the tuner command: the partial cache must not skip the scan.
+    // The same command streams the saved multiplex so the scan succeeds.
     let marker = fixture.path.join("spawned");
     let ts = fixture.path.join("mux.ts");
     let command = format!(
@@ -1590,20 +1591,128 @@ async fn a_partial_cache_is_restored_but_the_scan_continues() {
         .expect("rewrite tuners.yml");
 
     let manager = fixture.manager();
+    // A record already in the table (a concurrent manual re-scan, or the
+    // preload) must survive the partial restore: it is merged, not wiped.
+    let mut existing = ServiceRecord::new(NETWORK_ID, TSID, 0x0500, 0x01, "Kept");
+    existing.channel = Some(("GR".to_string(), "27".to_string()));
+    manager.services().upsert(existing);
+
     run_startup(&fixture, manager.clone()).await;
 
+    assert!(marker.exists(), "a partial cache must not skip the scan");
     assert!(
-        marker.exists(),
-        "a partial cache must not skip the scan: sessions={:?}",
-        manager.sessions_snapshot()
+        manager
+            .services()
+            .list()
+            .iter()
+            .any(|record| record.name == "Kept"),
+        "the partial restore must merge, not clear, the in-memory table"
     );
-    assert_eq!(manager.services().list().len(), 2);
+    assert_eq!(manager.services().list().len(), 3);
     let cache = read_service_cache(&fixture.path)
         .expect("read")
         .expect("present");
     assert!(
         !cache.partial,
         "a scan that finishes without retries writes partial = false"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_finished_retry_clears_the_partial_flag_even_without_new_services() {
+    // Pass 1: one channel is scanned and the other is Busy (a viewer holds one
+    // tuner), so the cache is written with partial: true. Pass 2: the viewer
+    // is gone and the tuner now streams no SI (a flag file), so the table does
+    // not change. The completed scan must still rewrite the cache with
+    // partial: false, or every boot would rescan.
+    let fixture = Fixture::new(&tuners("true", "true"), "");
+    std::fs::write(
+        fixture.path.join("server.yml"),
+        "addr: \":0\"\nidle_timeout_secs: 1\ntuner_readiness_timeout_secs: 1\nscan_channel_timeout_secs: 2\n",
+    )
+    .expect("write server.yml");
+    let ts = fixture.write_ts("mux.ts", &core_multiplex(SERVICES_27, true, true));
+    // Pass 2's tuner exits before any data (a TunerFailed channel, which is
+    // not retried and produces no services) once the flag file exists.
+    let flag = fixture.path.join("broken-now");
+    let command = format!(
+        "sh -c \"if [ -e {flag} ]; then exit 1; fi; cat {ts}; sleep 30\"",
+        flag = flag.display(),
+        ts = ts.display()
+    );
+    std::fs::write(
+        fixture.path.join("tuners.yml"),
+        format!(
+            "- name: a\n  types: [GR]\n  command: '{command}'\n\
+             - name: b\n  types: [GR]\n  command: '{command}'\n"
+        ),
+    )
+    .expect("rewrite tuners.yml");
+    std::fs::write(
+        fixture.path.join("channels.yml"),
+        format!("{GOOD_CHANNEL}{SECOND_CHANNEL}"),
+    )
+    .expect("write channels.yml");
+
+    let manager = fixture.manager();
+    // A viewer holds the second tuner, so in pass 1 one channel is scanned and
+    // the other is Busy.
+    let viewer = manager
+        .acquire(
+            "GR",
+            "99",
+            TunerUser::new("viewer", 0),
+            Some("b".to_string()),
+            true,
+        )
+        .await
+        .expect("the viewer must hold the tuner");
+
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(startup_scan_with(
+        manager.clone(),
+        fixture.config(),
+        fixture.path.clone(),
+        shutdown_rx,
+        |_| Duration::from_millis(300),
+    ));
+
+    // Wait for pass 1 to write the partial cache, then make the tuner fail and
+    // release the viewer for pass 2.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let services = loop {
+        if let Ok(Some(cache)) = read_service_cache(&fixture.path) {
+            if cache.partial {
+                break cache.services;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the partial cache was not written: sessions={:?}",
+            manager.sessions_snapshot()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(!services.is_empty(), "pass 1 cached its services");
+    std::fs::write(&flag, b"").expect("make the tuner fail on pass 2");
+    drop(viewer);
+
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("the scan finished")
+        .expect("startup scan task");
+
+    let cache = read_service_cache(&fixture.path)
+        .expect("read")
+        .expect("present");
+    assert_eq!(
+        cache.services, services,
+        "pass 2 produced no new services, so the table did not change"
+    );
+    assert!(
+        !cache.partial,
+        "a scan with no retries left clears partial even without new services"
     );
     manager.shutdown().await;
 }
