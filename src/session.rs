@@ -1304,7 +1304,7 @@ impl SessionManager {
         tap: SessionTap,
         bypass_pipeline: bool,
     ) -> Result<Subscription, AcquireError> {
-        self.acquire_inner(type_name, channel, user, pin, tap, bypass_pipeline, false)
+        self.acquire_inner(type_name, channel, user, pin, tap, bypass_pipeline)
             .await
             .map_err(|failure| failure.error)
     }
@@ -1343,7 +1343,7 @@ impl SessionManager {
         tap: SessionTap,
         bypass_pipeline: bool,
     ) -> Result<Subscription, AcquireFailure> {
-        self.acquire_inner(type_name, channel, user, None, tap, bypass_pipeline, true)
+        self.acquire_inner(type_name, channel, user, None, tap, bypass_pipeline)
             .await
     }
 
@@ -1357,7 +1357,6 @@ impl SessionManager {
         pin: Option<String>,
         tap: SessionTap,
         bypass_pipeline: bool,
-        scan: bool,
     ) -> Result<Subscription, AcquireFailure> {
         let inner = Arc::clone(&self.inner);
         let pin = pin.and_then(|name| {
@@ -1390,7 +1389,6 @@ impl SessionManager {
                         user,
                         tap,
                         bypass_pipeline,
-                        scan,
                         wait_deadline(inner.config.server.tuner_readiness_timeout()),
                     )
                     .await;
@@ -1429,7 +1427,6 @@ impl SessionManager {
                     &extra_args,
                     &failed,
                     bypass_pipeline,
-                    scan,
                 )
             };
 
@@ -1539,7 +1536,6 @@ impl SessionManager {
         user: TunerUser,
         tap: SessionTap,
         bypass_pipeline: bool,
-        scan: bool,
         wait_deadline: tokio::time::Instant,
     ) -> Result<Subscription, AcquireFailure> {
         let inner = Arc::clone(&self.inner);
@@ -1581,7 +1577,6 @@ impl SessionManager {
                         &route.extra_args,
                         &failed,
                         bypass_pipeline,
-                        scan,
                     )
                 };
                 match selection {
@@ -2055,7 +2050,6 @@ fn select(
     extra_args: &str,
     failed: &HashSet<String>,
     bypass_pipeline: bool,
-    scan: bool,
 ) -> Selection {
     // A pinned tuner must exist and support the type (SPEC §6.3); a route's
     // tuner must too (SPEC §6.4), though the routed caller already skips
@@ -2180,11 +2174,13 @@ fn select(
         })
         .filter(|session| match session.max_priority() {
             Some(victim_max) => can_grab(user.priority, victim_max),
-            // A 0-user (idle) session can be reused for another channel by any
-            // non-negative request; a labelled scan may also retire it (its
-            // priority can never win a takeover otherwise), but a plain
-            // negative priority still cannot.
-            None => user.priority >= 0 || scan,
+            // A 0-user (idle) session has nobody waiting for it, so retiring it
+            // (kill + restart on the other channel) costs no user anything:
+            // any request, including a plain negative priority one, may reuse
+            // the tuner. Refusing this made a negative-priority request wait
+            // out `idle_timeout_secs` with 503s (the idle timer is the only
+            // other thing that releases the session).
+            None => true,
         })
         .collect();
     // Weakest first; ties are broken by age so the oldest session goes.
@@ -5714,6 +5710,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_negative_priority_reuses_an_idle_session_of_another_channel() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = fixture(&dir, "stream.bin", &[packet(0x11), packet(0x22)]);
+        let tuners = tuner_yaml("t0", &["GR"], &streaming_command(&path));
+        let manager = manager(
+            &dir,
+            &tuners,
+            &channels_yaml(&[("GR", "27"), ("GR", "28")]),
+            &pipelines_passthrough(),
+            30,
+            188,
+            8,
+        );
+
+        let first = manager
+            .acquire("GR", "27", user("a", 0), None, true)
+            .await
+            .expect("first acquire");
+        let first_id = first.session_id;
+        drop(first);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while manager.sessions_snapshot()[0].users != 0 {
+            assert!(std::time::Instant::now() < deadline, "never idle");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // SPEC §6.2: a 0-user session has nobody waiting for it, so even a
+        // plain negative-priority request (not a labelled scan) may retire it
+        // for another channel instead of getting 503 until the idle timer fires.
+        let second = manager
+            .acquire("GR", "28", user("neg", SCAN_PRIORITY), None, true)
+            .await
+            .expect("the idle session is reused for the next channel");
+        assert_ne!(second.session_id, first_id);
+        assert_eq!(manager.sessions_snapshot()[0].channel, "28");
+
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_different_decode_mode_for_the_same_channel_is_a_conflict() {
         let dir = TempDir::new().expect("tempdir");
         let path = fixture(&dir, "stream.bin", &[packet(0x11), packet(0x22)]);
@@ -6704,7 +6740,6 @@ mod tests {
                 ],
                 user("a", 0),
                 SessionTap::Raw,
-                false,
                 false,
                 tokio::time::Instant::now(),
             )
