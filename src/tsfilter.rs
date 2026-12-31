@@ -784,6 +784,7 @@ impl ServiceFilter {
         self.pmt_assembler.reset();
         self.pcr_pid = None;
         self.es_pids.clear();
+        self.carousel_pids.clear();
         self.pmt_version = None;
         self.pmt_seen = false;
         self.rebuild_allowed();
@@ -823,11 +824,28 @@ impl ServiceFilter {
                     all_known = false;
                 }
             }
-            let carousels_known = pmt
-                .carousel_pids
-                .iter()
-                .all(|pid| self.carousel_pids.contains(pid));
-            if all_known && carousels_known && distinct == self.es_pids.len() {
+            // Compare the carousel set the same way: every distinct carousel
+            // PID of the PMT must already be known, and there must be no extra
+            // one on the filter side.
+            let mut distinct_carousels = 0usize;
+            let mut carousels_known = true;
+            for (i, &pid) in pmt.carousel_pids.iter().enumerate() {
+                if pid == NULL_PID {
+                    continue;
+                }
+                if pmt.carousel_pids[..i].contains(&pid) {
+                    continue;
+                }
+                distinct_carousels += 1;
+                if !self.carousel_pids.contains(&pid) {
+                    carousels_known = false;
+                }
+            }
+            if all_known
+                && carousels_known
+                && distinct == self.es_pids.len()
+                && distinct_carousels == self.carousel_pids.len()
+            {
                 return;
             }
         }

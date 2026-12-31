@@ -256,7 +256,7 @@ types:                                # チャンネルタイプ → pipeline �
 - 動作：
   - ISDB の PAT の `program_number == service_id(sid)` 照合
   - PAT を対象プログラム 1 件のみに書き換え **+ CRC32 (MPEG-2) 再計算**
-  - 対象 PMT（PCR_PID 含む）+ 対象 ES PIDs + 対象 PMT が DSM-CC カルーセルとして宣言した PIDs (stream type `0x0B` / `0x0D` または data carousel descriptor `0x13`) + 固定 PID (`0x0000` / `0x0001` / `0x0010` / `0x0011` / `0x0029`) のみ通過
+  - 対象 PMT（PCR_PID 含む）+ 対象 ES PIDs + 対象 PMT の ES ループの ES が DSM-CC カルーセルとして宣言した PIDs (stream type `0x0B` / `0x0D` または data carousel descriptor `0x13`) + 固定 PID (`0x0000` / `0x0001` / `0x0010` / `0x0011` / `0x0029`) のみ通過
   - EIT (`0x0012`) は**任意**。`server.yml` の `service_stream_keep_eit: true` のときだけ許可集合に入れ、PAT/PMT より前から全サービスの EIT を加工せず通す（既定 `false` では破棄）
   - NULL (`0x1FFF`) と TEI 付きパケットは破棄
 - 実装メモ:

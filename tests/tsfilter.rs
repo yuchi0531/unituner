@@ -421,6 +421,69 @@ fn a_tei_pat_is_not_rewritten() {
 // 4. PMT version changes
 // ---------------------------------------------------------------------------
 
+/// PMT with a DSM-CC type A (0x0B) carousel ES carrying `carousel_pid`.
+fn pmt_with_carousel(program_number: u16, version: u8, carousel_pid: u16) -> Vec<u8> {
+    let mut rest = Vec::new();
+    rest.extend_from_slice(&(0xE000 | TARGET_PCR).to_be_bytes());
+    rest.extend_from_slice(&[0xF0, 0x00]); // program_info_length 0
+    rest.extend_from_slice(&[
+        0x0B,
+        (0xE0 | (carousel_pid >> 8)) as u8,
+        carousel_pid as u8,
+        0xF0,
+        0x00,
+    ]);
+    section(0x02, program_number, version, &rest)
+}
+
+#[test]
+fn a_removed_carousel_pid_stops_being_forwarded_on_a_pmt_update() {
+    const CAROUSEL: u16 = 0x04D8;
+    let with_carousel = pmt_with_carousel(TARGET, 0, CAROUSEL);
+    let without = pmt_section(TARGET, 1, TARGET_PCR, &TARGET_ES);
+    let mut stream = section_packets(PAT_PID, &three_program_pat(), 0);
+    stream.extend_from_slice(&section_packets(TARGET_PMT, &with_carousel, 0));
+    stream.extend_from_slice(&es_packet(CAROUSEL, 0, 0xC1));
+    stream.extend_from_slice(&section_packets(TARGET_PMT, &without, 1));
+    stream.extend_from_slice(&es_packet(CAROUSEL, 1, 0xC2));
+
+    let mut filter = ServiceFilter::new(TARGET);
+    let out = filter.push(&stream);
+    assert_eq!(
+        pids(&out).iter().filter(|&&pid| pid == CAROUSEL).count(),
+        1,
+        "the carousel PID is forwarded only while the PMT declares it"
+    );
+    assert_eq!(filter.pmt_updates, 2);
+}
+
+#[test]
+fn a_pmt_pid_move_drops_the_old_carousel_pid() {
+    const CAROUSEL: u16 = 0x04D8;
+    const NEW_PMT: u16 = 0x0103;
+    let new_pat = pat_section(&[(TARGET, NEW_PMT)]);
+    let mut stream = section_packets(PAT_PID, &three_program_pat(), 0);
+    stream.extend_from_slice(&section_packets(
+        TARGET_PMT,
+        &pmt_with_carousel(TARGET, 0, CAROUSEL),
+        0,
+    ));
+    stream.extend_from_slice(&es_packet(CAROUSEL, 0, 0xC1));
+    // A PAT that moves the service to another PMT PID: the old PMT's
+    // carousel PIDs must not stay in the allowed set.
+    stream.extend_from_slice(&section_packets(PAT_PID, &new_pat, 1));
+    stream.extend_from_slice(&es_packet(CAROUSEL, 1, 0xC2));
+
+    let mut filter = ServiceFilter::new(TARGET);
+    let out = filter.push(&stream);
+    assert_eq!(filter.pmt_pid(), Some(NEW_PMT));
+    assert_eq!(
+        pids(&out).iter().filter(|&&pid| pid == CAROUSEL).count(),
+        1,
+        "the old carousel PID must not survive a PMT PID move"
+    );
+}
+
 #[test]
 fn pmt_version_change_rebuilds_the_pid_set() {
     let mut stream = Vec::new();
