@@ -505,7 +505,7 @@ PX-S1UD（ISDB-T、単一チューナー）+ recisdb + arib-b25-stream-test の�
 
 ## 制限事項
 
-- EPG（xmltv）・録画・タイムシフト・ロゴ（CDT）・MMT/TLV の内部処理・websocket・HDHR は実装していない。IPTV はプレイリスト（`/api/iptv/playlist`）のみで、`/api/iptv/xmltv` / `/api/iptv/epg` は 404。TLV は pipeline 内の外部コマンドで MPEG-TS に変換してから渡す前提。
+- EPG（xmltv）・録画・タイムシフト・ロゴ（CDT）・MMT/TLV の内部処理・websocket・HDHR は実装していない（CDT と PMT が宣言した DSM-CC カルーセル PID は service stream で透過するだけで、解釈はしない）。IPTV はプレイリスト（`/api/iptv/playlist`）のみで、`/api/iptv/xmltv` / `/api/iptv/epg` は 404。TLV は pipeline 内の外部コマンドで MPEG-TS に変換してから渡す前提。
 - `/api/programs` は常に `[]`、`/api/programs/{id}` は 404。
 - service stream の EIT は既定で落とす。クライアントが EIT を直接読む場合は `server.yml` の `service_stream_keep_eit: true` にする。unituner は EIT を解析・スコープしないため、このとき全サービスの EIT（EIT-other 含む）が加工されずに流れる。channel stream には影響しない。
 - `/api/config/{tuners,channels}` の GET/PUT（設定 CRUD）は非対応。例外は `PUT /api/config/channels/scan` のみ。

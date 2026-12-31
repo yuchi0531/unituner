@@ -49,7 +49,7 @@ unituner が解く問題は 1 つだけ。
 
 やらない:
 
-- EPG、録画、タイムシフト、ロゴ（CDT）の解釈（CDT は service stream で固定 PID として透過するだけ）、番組情報
+- EPG、録画、タイムシフト、ロゴ（CDT）の解釈（CDT は service stream で固定 PID として透過するだけ。BS/CS/CATV のロゴモジュールを運ぶ DSM-CC カルーセルも PMT が宣言した PID を透過するだけで、中身は解釈しない）、番組情報
 - MMT/TLV の内部処理、B-CAS / B25 / C-CAS の内蔵デコード
 - 永続 DB、hot reload、認証、マルチノード
 

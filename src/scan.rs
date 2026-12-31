@@ -3769,6 +3769,7 @@ mod tests {
                 section_number: 0,
                 last_section_number: 0,
                 streams: Vec::new(),
+                carousel_pids: Vec::new(),
             }),
             None,
         );

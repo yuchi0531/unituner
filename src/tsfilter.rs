@@ -14,7 +14,9 @@
 //! * PID `0x0012` (EIT) only when [`ServiceFilterOptions::keep_eit`] is set,
 //!   byte-identical and unscoped (all services' EIT, including EIT-other).
 //! * The target programme's PMT, whose PID is learned from the PAT.
-//! * That PMT's `PCR_PID` and every elementary-stream PID it lists. The PID
+//! * That PMT's `PCR_PID`, every elementary-stream PID it lists and the PIDs
+//!   of DSM-CC data carousels (stream type `0x0B` / `0x0D` or the data carousel
+//!   descriptor `0x13`) so BS/CS/CATV logo modules reach the receiver. The PID
 //!   set is rebuilt whenever the PMT's `version_number` or its contents change.
 //!
 //! Everything else is dropped. Null packets (`0x1FFF`) and packets with the
@@ -321,6 +323,8 @@ pub struct ServiceFilter {
     pcr_pid: Option<u16>,
     /// Elementary-stream PIDs of the target programme.
     es_pids: Vec<u16>,
+    /// DSM-CC data-carousel PIDs of the target programme (logo modules).
+    carousel_pids: Vec<u16>,
     /// `version_number` of the PMT currently applied.
     pmt_version: Option<u8>,
     /// Whether a PMT for the target programme has been seen.
@@ -329,7 +333,7 @@ pub struct ServiceFilter {
     pmt_assembler: SectionAssembler,
     /// Bytes of a trailing partial packet, kept for the next push.
     buf: Vec<u8>,
-    /// O(1) allow-set for PIDs (8192 bits): fixed + PMT + PCR + ES.
+    /// O(1) allow-set for PIDs (8192 bits): fixed + PMT + PCR + ES + carousel.
     /// Rebuilt only when the PAT/PMT changes the set, so the per-packet
     /// hot path is a bit test instead of two linear scans.
     allowed_bitmap: [u64; 128],
@@ -386,6 +390,7 @@ impl ServiceFilter {
             pmt_pid: None,
             pcr_pid: None,
             es_pids: Vec::new(),
+            carousel_pids: Vec::new(),
             pmt_version: None,
             pmt_seen: false,
             pat: PatState::default(),
@@ -476,6 +481,9 @@ impl ServiceFilter {
             set(&mut self.allowed_bitmap, pid);
         }
         for &pid in &self.es_pids {
+            set(&mut self.allowed_bitmap, pid);
+        }
+        for &pid in &self.carousel_pids {
             set(&mut self.allowed_bitmap, pid);
         }
     }
@@ -815,7 +823,11 @@ impl ServiceFilter {
                     all_known = false;
                 }
             }
-            if all_known && distinct == self.es_pids.len() {
+            let carousels_known = pmt
+                .carousel_pids
+                .iter()
+                .all(|pid| self.carousel_pids.contains(pid));
+            if all_known && carousels_known && distinct == self.es_pids.len() {
                 return;
             }
         }
@@ -825,16 +837,24 @@ impl ServiceFilter {
                 streams.push(pid);
             }
         }
+        let mut carousels: Vec<u16> = Vec::with_capacity(pmt.carousel_pids.len());
+        for &pid in &pmt.carousel_pids {
+            if pid != NULL_PID && !carousels.contains(&pid) {
+                carousels.push(pid);
+            }
+        }
         let changed = !self.pmt_seen
             || self.pmt_version != version
             || self.pcr_pid != Some(pmt.pcr_pid)
             || self.es_pids.len() != streams.len()
-            || streams.iter().any(|pid| !self.es_pids.contains(pid));
+            || streams.iter().any(|pid| !self.es_pids.contains(pid))
+            || self.carousel_pids != carousels;
         if changed {
             self.pmt_seen = true;
             self.pmt_version = version;
             self.pcr_pid = Some(pmt.pcr_pid);
             self.es_pids = streams;
+            self.carousel_pids = carousels;
             self.rebuild_allowed();
             self.pmt_updates += 1;
         }

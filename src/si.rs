@@ -73,6 +73,14 @@ const TABLE_ID_SDT_OTHER: u8 = 0x46;
 /// carries `remote_control_key_id`. The `arib` crate keeps it as
 /// `Descriptor::Unknown`.
 const DESCRIPTOR_TAG_TS_INFORMATION: u8 = 0xCD;
+/// Descriptor tag of the data carousel descriptor (ARIB STD-B10, 0x13).
+/// The `arib` crate keeps it as `Descriptor::Unknown`; its presence on an ES
+/// marks that ES as a DSM-CC data carousel.
+const DESCRIPTOR_TAG_DATA_CAROUSEL: u8 = 0x13;
+/// Stream type of DSM-CC type A (U-N messages).
+const STREAM_TYPE_DSMCC_TYPE_A: u8 = 0x0B;
+/// Stream type of DSM-CC type C (tabled data, the usual data carousel).
+const STREAM_TYPE_DSMCC_TYPE_C: u8 = 0x0D;
 
 /// Computes the CRC32 used by MPEG-2 systems and ARIB STD-B10 sections.
 ///
@@ -244,6 +252,14 @@ pub struct PmtInfo {
     pub pcr_pid: u16,
     /// `(stream_type, elementary_pid)` for every elementary stream.
     pub streams: Vec<(u8, u16)>,
+    /// PIDs of the DSM-CC data carousels (BS/CS/CATV logo modules), in PMT
+    /// order.
+    ///
+    /// An ES is a carousel when its stream type is DSM-CC (`0x0B` / `0x0D`)
+    /// or when it carries a data carousel descriptor (ARIB STD-B10 tag `0x13`).
+    /// The service filter forwards these PIDs untouched; the carousel itself
+    /// is not interpreted here.
+    pub carousel_pids: Vec<u16>,
     /// Table `version_number` (0-31).
     pub version_number: u8,
     /// `current_next_indicator`: `false` means the table is not yet applicable.
@@ -500,16 +516,22 @@ pub fn parse_pmt(section: &[u8]) -> Result<PmtInfo, SiError> {
     let Table::Pmt(pmt) = read_table(section)? else {
         return Err(SiError::Parse("not a PMT".to_owned()));
     };
-    let streams = pmt
-        .streams
-        .into_iter()
-        .filter(|stream| stream.elementary_pid != 0x1FFF)
-        .map(|stream| (stream.stream_type, stream.elementary_pid))
-        .collect();
+    let mut streams = Vec::with_capacity(pmt.streams.len());
+    let mut carousel_pids = Vec::new();
+    for stream in pmt.streams {
+        if stream.elementary_pid == 0x1FFF {
+            continue;
+        }
+        streams.push((stream.stream_type, stream.elementary_pid));
+        if is_carousel_stream(stream.stream_type, &stream.descriptors) {
+            carousel_pids.push(stream.elementary_pid);
+        }
+    }
     Ok(PmtInfo {
         program_number: pmt.program_number,
         pcr_pid: pmt.pcr_pid,
         streams,
+        carousel_pids,
         version_number: pmt.version_number,
         current_next: pmt.current_next_indicator,
         section_number: pmt.section_number,
@@ -616,6 +638,20 @@ fn remote_control_key_id_of(descriptor: &Descriptor) -> Option<u8> {
         Descriptor::Unknown(DESCRIPTOR_TAG_TS_INFORMATION, body) => body.first().copied(),
         _ => None,
     }
+}
+
+/// Whether an elementary stream is a DSM-CC data carousel, by its stream type
+/// or its data carousel descriptor.
+fn is_carousel_stream(stream_type: u8, descriptors: &[Descriptor]) -> bool {
+    matches!(
+        stream_type,
+        STREAM_TYPE_DSMCC_TYPE_A | STREAM_TYPE_DSMCC_TYPE_C
+    ) || descriptors.iter().any(|descriptor| {
+        matches!(
+            descriptor,
+            Descriptor::Unknown(DESCRIPTOR_TAG_DATA_CAROUSEL, _)
+        )
+    })
 }
 
 /// Parses any section the four supported table ids cover.
@@ -1648,6 +1684,34 @@ mod tests {
         assert!(info.current_next);
         assert_eq!(info.section_number, 0);
         assert_eq!(info.last_section_number, 0);
+    }
+
+    #[test]
+    fn a_pmt_reports_dsmcc_carousel_pids_by_stream_type_and_descriptor() {
+        // Three streams: H.264 (not a carousel), a DSM-CC type A stream
+        // (stream_type 0x0B, PID 0x4D8) and a private-data stream carrying the
+        // data carousel descriptor (tag 0x13, PID 0x4D9).
+        let section = section(
+            0x02,
+            0x0408,
+            vec![
+                0xE1, 0xF1, // PCR_PID 0x1F1
+                0xF0, 0x00, // program_info_length 0
+                0x1B, 0xE1, 0xF1, 0xF0, 0x00, // H.264 on 0x1F1
+                0x0B, 0xE4, 0xD8, 0xF0, 0x00, // DSM-CC type A on 0x4D8
+                0x06, 0xE4, 0xD9, 0xF0, 0x06, // private data on 0x4D9
+                0x13, 0x04, 0x00, 0x00, 0x00, 0x01, // data carousel descriptor
+            ],
+        );
+        let info = parse_pmt(&section).expect("PMT must parse");
+        assert_eq!(info.streams.len(), 3);
+        assert_eq!(info.carousel_pids, vec![0x4D8, 0x4D9]);
+    }
+
+    #[test]
+    fn a_pmt_without_dsmcc_streams_has_no_carousel_pids() {
+        let info = parse_pmt(&pmt_section()).expect("PMT must parse");
+        assert!(info.carousel_pids.is_empty());
     }
 
     #[test]

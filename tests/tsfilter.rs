@@ -282,6 +282,55 @@ fn passes_the_cdt_logo_pid_through() {
     );
 }
 
+#[test]
+fn passes_the_dsmcc_carousel_pids_through() {
+    // BS/CS/CATV logo carousels: one ES declared with stream_type 0x0B
+    // (DSM-CC type A) and one declared as private data with the ARIB data
+    // carousel descriptor (tag 0x13) in its ES descriptor loop.
+    const CAROUSEL_BY_TYPE: u16 = 0x04D8;
+    const CAROUSEL_BY_DESC: u16 = 0x04D9;
+    let mut rest = Vec::new();
+    rest.extend_from_slice(&(0xE000 | TARGET_PCR).to_be_bytes()); // PCR_PID
+    rest.extend_from_slice(&[0xF0, 0x00]); // program_info_length 0
+    for &pid in &TARGET_ES {
+        rest.extend_from_slice(&[0x1B, (0xE0 | (pid >> 8)) as u8, pid as u8, 0xF0, 0x00]);
+    }
+    rest.extend_from_slice(&[
+        0x0B,
+        (0xE0 | (CAROUSEL_BY_TYPE >> 8)) as u8,
+        CAROUSEL_BY_TYPE as u8,
+        0xF0,
+        0x00,
+    ]);
+    rest.extend_from_slice(&[
+        0x06,
+        (0xE0 | (CAROUSEL_BY_DESC >> 8)) as u8,
+        CAROUSEL_BY_DESC as u8,
+        0xF0,
+        0x06,
+    ]);
+    rest.extend_from_slice(&[0x13, 0x04, 0x00, 0x00, 0x00, 0x01]); // data carousel descriptor
+    let pmt = section(0x02, TARGET, 0, &rest);
+
+    let mut stream = section_packets(PAT_PID, &three_program_pat(), 0);
+    stream.extend_from_slice(&section_packets(TARGET_PMT, &pmt, 0));
+    stream.extend_from_slice(&es_packet(CAROUSEL_BY_TYPE, 0, 0xC1));
+    stream.extend_from_slice(&es_packet(CAROUSEL_BY_DESC, 0, 0xC2));
+
+    let mut filter = ServiceFilter::new(TARGET);
+    let out = filter.push(&stream);
+    let out_pids = pids(&out);
+    assert!(
+        out_pids.contains(&CAROUSEL_BY_TYPE),
+        "DSM-CC carousel PID {CAROUSEL_BY_TYPE:#06x} must survive: {out_pids:#x?}"
+    );
+    assert!(
+        out_pids.contains(&CAROUSEL_BY_DESC),
+        "data carousel descriptor PID {CAROUSEL_BY_DESC:#06x} must survive: {out_pids:#x?}"
+    );
+    assert_eq!(filter.packets_dropped_unknown_pid, 0);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Rewritten PAT contents
 // ---------------------------------------------------------------------------

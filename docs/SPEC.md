@@ -13,6 +13,7 @@
 - **設計原則: 標準仕様にのみ対応する。** 本体が実装するのは MPEG-2 TS（188 バイト。204 はパリティを落として受ける）、ARIB STD-B10 の SI、ARIB STD-B24 の文字、mirakurun 互換 API のサブセットだけ。特殊ケース（192 バイトフレーミング、TLV/MMT、ベンダー固有のスクランブル/リマックス等）は pipeline の外部コマンド・設定・別ツールで吸収する。ベンダー名・機種名で分岐するコードを本体に足さない（[POLICY.md](POLICY.md)）。
 - 扱わないもの: MMT/TLV の内部処理、EPG、ロゴ (CDT) の解釈、B-CAS/B25/C-CAS の内蔵デコード、録画/タイムシフト、HDHR/xmltv、websocket、永続化 DB、hot reload。
   - CDT (PID `0x0029`) は service stream でも固定 PID として**そのまま透過**する（ロゴの解釈・抽出は unituner の責務ではなく、受け取った側の仕事）。`hasLogoData` は従来どおり `false` を返す。
+  - BS/CS/CATV のロゴモジュールを運ぶ DSM-CC カルーセル (PMT の ES を stream type `0x0B` / `0x0D` または data carousel descriptor `0x13` で宣言) の PID も service stream で**そのまま透過**する（カルーセルの中身は解釈しない）。
   - TLV は必ず pipeline 内の外部コマンドで TS 変換されてから内蔵コードに来る前提。内蔵処理は MPEG-TS のみ。
 - TS 変換・デスクランブルは全てユーザー定義 pipeline の外部コマンドに委譲する（デスクランブルは外部 B25 デコーダ、例: `arib-b25-stream-test`）。パイプライン通過後の TS だけをサービス検出・フィルタ・配信に使う。
 
@@ -255,7 +256,7 @@ types:                                # チャンネルタイプ → pipeline �
 - 動作：
   - ISDB の PAT の `program_number == service_id(sid)` 照合
   - PAT を対象プログラム 1 件のみに書き換え **+ CRC32 (MPEG-2) 再計算**
-  - 対象 PMT（PCR_PID 含む）+ 対象 ES PIDs + 固定 PID (`0x0000` / `0x0001` / `0x0010` / `0x0011`) のみ通過
+  - 対象 PMT（PCR_PID 含む）+ 対象 ES PIDs + 対象 PMT が DSM-CC カルーセルとして宣言した PIDs (stream type `0x0B` / `0x0D` または data carousel descriptor `0x13`) + 固定 PID (`0x0000` / `0x0001` / `0x0010` / `0x0011` / `0x0029`) のみ通過
   - EIT (`0x0012`) は**任意**。`server.yml` の `service_stream_keep_eit: true` のときだけ許可集合に入れ、PAT/PMT より前から全サービスの EIT を加工せず通す（既定 `false` では破棄）
   - NULL (`0x1FFF`) と TEI 付きパケットは破棄
 - 実装メモ:
