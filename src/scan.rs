@@ -2188,12 +2188,12 @@ pub async fn startup_scan_with(
 ) {
     let fingerprint = service_fingerprint(&config.channels);
     let table = manager.services();
-    // The number of services a healthy cache holds, read from `services.json`
-    // *before* this scan overwrites it (target 0 when there is no usable
-    // cache, i.e. a first boot). A partial snapshot that shrinks the cache by
-    // more than half is rejected (see [`shrinks_healthy_cache`]): an EPG
-    // grabber holding the tuners for a few minutes must not replace a full
-    // cache with the handful of channels this boot managed to scan.
+    // How many services `services.json` holds before this scan may overwrite
+    // it (0 when there is no usable cache, i.e. a first boot). A partial
+    // snapshot that shrinks the cache by more than half is rejected (see
+    // [`shrinks_healthy_cache`]): an EPG grabber holding the tuners for a few
+    // minutes must not replace a bigger cache with the handful of channels
+    // this boot managed to scan.
     let existing_services = cached_service_count(&config_dir, &fingerprint);
 
     match read_service_cache(&config_dir) {
@@ -2319,23 +2319,28 @@ pub async fn startup_scan_with(
             summary.found > 0 || (retry.is_empty() && summary.hard_failures == 0)
         };
         let mut wrote_this_pass = false;
+        // Drop records of channels that are no longer enabled, before the
+        // snapshot size is compared: what would be written is what survives
+        // the retain. Busy or no-signal channels are still enabled, so their
+        // records survive.
+        if should_write {
+            retain_enabled_channels(table, &config);
+        }
         // One place decides whether a write is allowed to touch the file, so a
-        // partial snapshot can never eat a healthy cache (see
-        // [`shrinks_healthy_cache`]).
-        let reject_partial = shrinks_healthy_cache(partial, table.len(), existing_services);
-        if reject_partial {
+        // partial snapshot can never eat a bigger cache (see
+        // [`shrinks_healthy_cache`]). The guard only speaks up when a write
+        // would really have happened, so a long backoff loop (or the give-up
+        // branch below) does not repeat the warning on every pass.
+        let mut warned_shrink = false;
+        if should_write && shrinks_healthy_cache(partial, table.len(), existing_services) {
+            warned_shrink = true;
             tracing::warn!(
                 existing = existing_services,
                 services = table.len(),
                 pass,
                 "startup scan: partial result is far smaller than the existing service cache, keeping it"
             );
-        }
-        let should_write = should_write && !reject_partial;
-        if should_write {
-            // Drop records of channels that are no longer enabled. Busy or
-            // no-signal channels are still enabled, so their records survive.
-            retain_enabled_channels(table, &config);
+        } else if should_write {
             match write_service_cache_with_partial(&config_dir, &fingerprint, table, partial) {
                 Ok(()) => {
                     cache_written = true;
@@ -2369,14 +2374,16 @@ pub async fn startup_scan_with(
             // not replace a healthy cache with a shrunken one either, so the
             // same guard as above applies.
             if !wrote_this_pass {
+                retain_enabled_channels(table, &config);
                 if shrinks_healthy_cache(true, table.len(), existing_services) {
-                    tracing::warn!(
-                        existing = existing_services,
-                        services = table.len(),
-                        "startup scan: giving up keeps the existing service cache"
-                    );
+                    if !warned_shrink {
+                        tracing::warn!(
+                            existing = existing_services,
+                            services = table.len(),
+                            "startup scan: giving up keeps the existing service cache"
+                        );
+                    }
                 } else if !(table.is_empty() && summary.hard_failures > 0) {
-                    retain_enabled_channels(table, &config);
                     if let Err(error) =
                         write_service_cache_with_partial(&config_dir, &fingerprint, table, true)
                     {
@@ -2416,9 +2423,9 @@ pub async fn startup_scan_with(
     }
 }
 
-/// Rejects a *partial* snapshot that would shrink a healthy cache far below
+/// Rejects a *partial* snapshot that would shrink the cache on disk far below
 /// what it held, so a boot that only reached a handful of channels (busy
-/// tuners held by an EPG grabber, a failed tuner) cannot replace the full
+/// tuners held by an EPG grabber, a failed tuner) cannot replace the
 /// `services.json` of a previous boot.
 ///
 /// `existing` is how many services the cache held before this scan (0 when
@@ -2427,6 +2434,11 @@ pub async fn startup_scan_with(
 /// (`partial: false`: `retry.is_empty()`, so every channel was really scanned)
 /// is always accepted, because a config that lost services must be able to
 /// shrink the cache.
+///
+/// Only a `partial: true` cache can ever get this far: a matching
+/// `partial: false` cache makes the whole scan a no-op before the first pass
+/// (see [`startup_scan_with`]). The guard therefore protects the partial
+/// cache of a boot that gave up, not a complete one.
 fn shrinks_healthy_cache(partial: bool, services: usize, existing: usize) -> bool {
     partial && services * 2 < existing
 }
@@ -2982,6 +2994,7 @@ fn write_atomically(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::service_cache_path;
     use std::collections::HashMap;
 
     fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -4289,5 +4302,49 @@ mod tests {
         );
 
         manager.shutdown().await;
+    }
+
+    #[test]
+    fn a_partial_snapshot_that_keeps_less_than_half_is_refused() {
+        assert!(shrinks_healthy_cache(true, 0, 253));
+        assert!(shrinks_healthy_cache(true, 41, 253));
+        assert!(shrinks_healthy_cache(true, 126, 253));
+        assert!(!shrinks_healthy_cache(true, 127, 253));
+        assert!(!shrinks_healthy_cache(true, 253, 253));
+    }
+
+    #[test]
+    fn a_complete_snapshot_and_a_first_boot_are_always_written() {
+        assert!(!shrinks_healthy_cache(false, 0, 253));
+        assert!(!shrinks_healthy_cache(false, 41, 253));
+        assert!(!shrinks_healthy_cache(true, 2, 0));
+        assert!(!shrinks_healthy_cache(true, 0, 0));
+    }
+
+    #[test]
+    fn the_cached_service_count_ignores_a_foreign_fingerprint() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let table = ServiceTable::new();
+        table.upsert(ServiceRecord::new(1, 2, 3, 0x01, "NHK"));
+        write_service_cache(dir.path(), "aaaa", &table).expect("write");
+
+        assert_eq!(cached_service_count(dir.path(), "aaaa"), 1);
+        assert_eq!(
+            cached_service_count(dir.path(), "bbbb"),
+            0,
+            "another channel list says nothing about this scan"
+        );
+    }
+
+    #[test]
+    fn the_cached_service_count_is_zero_without_a_usable_cache() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        assert_eq!(cached_service_count(dir.path(), "aaaa"), 0, "first boot");
+        std::fs::write(service_cache_path(dir.path()), b"{ not json").expect("write");
+        assert_eq!(
+            cached_service_count(dir.path(), "aaaa"),
+            0,
+            "a corrupt cache is a fresh scan"
+        );
     }
 }
