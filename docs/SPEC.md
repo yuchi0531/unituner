@@ -41,6 +41,7 @@ allowed_cidrs:                       # 許容 CIDR。既定は RFC1918 + loopbac
 allowed_hosts: []                    # 任意。webui が追加で受け付ける Host 名（既定は空）
 idle_timeout_secs: 5                 # 既定 5。最後の購読者が抜けてからプロセス群を kill
 subscriber_buffer_chunks: 1024       # 既定 1024。購読者ごとの bounded queue 容量（chunks）
+broadcast_capacity_chunks: 256       # 既定 256。セッション共有の broadcast ring 容量（chunks）
 chunk_size_bytes: 65536              # 既定 65536。購読者へ渡す chunk サイズ（64KB）
 service_stream_keep_eit: false       # 既定 false。true で service stream の EIT (PID 0x0012) を加工せず通す
 max_subscribers_per_session: 32      # 既定 32。1 セッションの購読者上限。超過は 429
@@ -352,7 +353,8 @@ mirakc-BS4K の `channels[].routes` 互換。`routes` を持つチャンネル�
 
 - 購読者ごとに bounded `mpsc` を持たせ、溢れたらそのクライアントだけ切断する（他購読者には影響しない）。
   - chunk サイズは 64KB 固定として購読者毎のバッファ予算を明記する（既定 1024 chunks）。chunk サイズが未定義だと最小/最大で 350× のメモリ差が出るため。
-  - broadcast チャンネルの容量（tokio broadcast の Lagged 発生可否）も定義する。mpsc 側の容量だけでなく broadcast 容量も budget に含める。
+  - broadcast チャンネルの容量（tokio broadcast の Lagged 発生可否）も定義する。`server.broadcast_capacity_chunks`（既定 256、1..=65536、chunk は `chunk_size_bytes` を 188 の倍数に切り下げたもの ≈64 KiB なので既定で ≈16 MiB/セッション）でセッション単位に共有し、budget に含める。
+  - `Lagged` を受けた購読者は切断せず、最も新しい chunk に resync して継続する（`subscriber lagged; resynchronising to the newest chunk` を warn し、セッションの `lagged_resyncs` カウンタを加算）。mpsc が Full の場合の切断方針は変えない。
 - 最後の購読者が抜けた後、`idle_timeout`（既定 5 秒）でプロセス群を kill する。
   - idle timeout と subscriber 上限は `server.yml` で変更可能にする（webui では閲覧のみなので値は定義だけ行う）。
 - per-IP / per-session の購読者数・セッション数に cap を設け、DoS（subprocess 爆発・メモリ枯渇）を防ぐ。
@@ -363,6 +365,7 @@ mirakc-BS4K の `channels[].routes` 互換。`routes` を持つチャンネル�
     | `max_subscribers_per_ip` | `16` | 1 クライアント IP が全セッション合計で持てる購読者数（TCP 接続元で数え、`X-Forwarded-For` は無視） |
     | `max_sessions` | `16` | 同時に存在するセッション数（登録中の `Starting` / `Stopping` も含む） |
     | `max_subscriber_buffer_bytes` | `2147483648`（2 GiB） | 全購読者キューの合計バイト上限 |
+    | `broadcast_capacity_chunks` | `256` | セッション共有の broadcast ring 容量（chunks、1..=65536）。Lagged 時は切断せず resync |
   - `max_sessions: 1` 相当の「1 チューナー 1 セッション」は既存の不変条件（`(tuner, type, channel)` ごとに 1 プロセス木、1 チャンネル 1 セッション）で保証されているため、`max_sessions_per_tuner` という独立フィールドは設けない。
   - 購読者 1 人は `chunk_size_bytes × subscriber_buffer_chunks`（既定 65536 × 1024 ≈ 64 MiB）を worst-case で予約する。既定 2 GiB は 32 購読者分にあたり、`max_subscribers_per_session: 32` と同じなので通常は per-session 上限の方が先に効く。この予算は「最悪ケースの予約」であり実使用量ではない（実際のキューはクライアントに配信中の分しか持たない）ため、2 GiB の予約は一般的なホストで許容できる。メモリが制約されたホストでは `max_subscriber_buffer_bytes` をさらに上げるか `subscriber_buffer_chunks` を下げる。
   - 上限は acquire 時にセッションレジストリのロック下で判定する（新規セッションは `reserve`、既存セッションへの参加は `attach`）。超過した要求は **429** `{"code":429,"reason":"Too Many Requests"}` を返し、既存の購読者はそのまま配信を続ける。参加の拒否は spawn 前に決まるため、拒否された要求がチューナーを起動することはない。
@@ -585,7 +588,7 @@ unituner/
 ## 14. 要定義（実装前に確定させるべき事項）
 
 - `addr` の既定値（loopback か全インタフェースか）
-  - 確定（Phase 1）: `":40772"` = 全インタフェース。`server.yml` の `idle_timeout_secs` / `subscriber_buffer_chunks` / `chunk_size_bytes` の既定はそれぞれ 5 / 1024 / 65536。
+  - 確定（Phase 1）: `":40772"` = 全インタフェース。`server.yml` の `idle_timeout_secs` / `subscriber_buffer_chunks` / `chunk_size_bytes` / `broadcast_capacity_chunks` の既定はそれぞれ 5 / 1024 / 65536 / 256。
 - `X-Mirakurun-Priority` 負値の扱い
 - 奪取リトライキュー（mirakurun の 50 回 × 250ms 相当の bounded wait を入れるか。推奨：入れる）
 - `X-Mirakc-Tuner` / `X-Mirakurun-Tuner` 同時指定時の優先規則

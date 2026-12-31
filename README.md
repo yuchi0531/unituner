@@ -46,6 +46,7 @@ allowed_cidrs:
 allowed_hosts: []                 # web UI が追加で受け付ける Host 名（任意）
 idle_timeout_secs: 5
 subscriber_buffer_chunks: 1024
+broadcast_capacity_chunks: 256   # セッション共有 broadcast ring 容量（chunk 数）
 chunk_size_bytes: 65536
 service_stream_keep_eit: false   # true で service stream の EIT (PID 0x0012) を加工せず通す
 max_subscribers_per_session: 32
@@ -69,6 +70,7 @@ child_env: {}
 | `allowed_hosts` | `[]`（空） | web UI が `Host` として受け付けるホスト名の追加リスト。空なら loopback / `allowed_cidrs` 内の IP / `localhost` のみ受理。`Host` が無い/空のリクエストは受理する（BonDriver_Mirakurun 等のネイティブクライアント用。ブラウザは authority 無しで送れないため DNS リバインディング対策は弱まらない）。存在するが許可外の `Host` は 403。ポート・スキーム・ブラケットなしのホスト名か IP リテラル。逆プロキシや mDNS 名で公開する場合は必ず列挙する |
 | `idle_timeout_secs` | `5` | 検証なし（0 も受理）。最後の購読者が抜けてからこの秒数後にプロセス木を止める |
 | `subscriber_buffer_chunks` | `1024` | 1 以上。購読者ごとの bounded queue 容量（chunks） |
+| `broadcast_capacity_chunks` | `256` | 1 以上 65536 以下。セッション単位で共有する broadcast ring の容量（chunks）。既定は ≈16 MiB/セッションで、10 Mbps のクライアントがロゴカルーセル 1 周分を読み切るのに足りる。ring から溢れた（Lagged）購読者は切断せず最新 chunk に resync する（mpsc が Full なら従来どおりその購読者だけ切断） |
 | `chunk_size_bytes` | `65536` | 1 以上。実際の chunk は 188 の倍数に切り下げる（65536 → 65424） |
 | `service_stream_keep_eit` | `false` | service stream の内蔵フィルタが EIT (PID `0x0012`) を通すか。`false` は EIT を破棄（従来の挙動）、`true` は PAT/PMT より前から全サービスの EIT（EIT-other 含む）を加工せず通す。unituner は EIT を解析もスコープもしない。channel stream には影響しない |
 | `max_subscribers_per_session` | `32` | 1 以上。1 セッションに同時接続できる購読者数。超えた要求は 429 |

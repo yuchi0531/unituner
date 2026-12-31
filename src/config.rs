@@ -44,6 +44,16 @@ pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 5;
 /// Default per-subscriber buffer, in chunks (SPEC §7).
 pub const DEFAULT_SUBSCRIBER_BUFFER_CHUNKS: usize = 1024;
 
+/// Default capacity of a session's broadcast ring, in chunks (SPEC §7).
+///
+/// With the default chunk size (≈64 KiB aligned) 256 chunks is ≈16 MiB, which
+/// at 10 Mbps is about 13 s: enough for a client that reads a whole BS/CS logo
+/// carousel without falling behind the broadcast.
+pub const DEFAULT_BROADCAST_CAPACITY_CHUNKS: usize = 256;
+
+/// Maximum `server.broadcast_capacity_chunks`.
+pub const MAX_BROADCAST_CAPACITY_CHUNKS: usize = 65_536;
+
 /// Default chunk size handed to subscribers (SPEC §7).
 pub const DEFAULT_CHUNK_SIZE_BYTES: usize = 65_536;
 
@@ -146,6 +156,13 @@ pub struct ServerConfig {
     pub idle_timeout_secs: u64,
     #[serde(default = "default_subscriber_buffer_chunks")]
     pub subscriber_buffer_chunks: usize,
+    /// Capacity of a session's broadcast ring, in chunks (SPEC §7).
+    ///
+    /// Shared by every subscriber of a session. A subscriber whose pump falls
+    /// this many chunks behind the broadcast misses the overwritten chunks and
+    /// resynchronises to the newest one instead of being dropped.
+    #[serde(default = "default_broadcast_capacity_chunks")]
+    pub broadcast_capacity_chunks: usize,
     #[serde(default = "default_chunk_size_bytes")]
     pub chunk_size_bytes: usize,
     /// Whether service streams forward EIT (PID `0x0012`) unmodified
@@ -242,6 +259,7 @@ impl Default for ServerConfig {
             allowed_hosts: Vec::new(),
             idle_timeout_secs: default_idle_timeout_secs(),
             subscriber_buffer_chunks: default_subscriber_buffer_chunks(),
+            broadcast_capacity_chunks: default_broadcast_capacity_chunks(),
             chunk_size_bytes: default_chunk_size_bytes(),
             service_stream_keep_eit: false,
             max_subscribers_per_session: default_max_subscribers_per_session(),
@@ -289,6 +307,10 @@ fn default_idle_timeout_secs() -> u64 {
 
 fn default_subscriber_buffer_chunks() -> usize {
     DEFAULT_SUBSCRIBER_BUFFER_CHUNKS
+}
+
+fn default_broadcast_capacity_chunks() -> usize {
+    DEFAULT_BROADCAST_CAPACITY_CHUNKS
 }
 
 fn default_chunk_size_bytes() -> usize {
@@ -595,6 +617,13 @@ fn validate_server(server: &ServerConfig, issues: &mut Vec<Issue>) {
             "server.yml",
             "subscriber_buffer_chunks",
             format!("must be between 1 and {MAX_SUBSCRIBER_BUFFER_CHUNKS}"),
+        ));
+    }
+    if !(1..=MAX_BROADCAST_CAPACITY_CHUNKS).contains(&server.broadcast_capacity_chunks) {
+        issues.push(Issue::new(
+            "server.yml",
+            "broadcast_capacity_chunks",
+            format!("must be between 1 and {MAX_BROADCAST_CAPACITY_CHUNKS}"),
         ));
     }
     if !(MIN_CHUNK_SIZE_BYTES..=MAX_CHUNK_SIZE_BYTES).contains(&server.chunk_size_bytes) {
@@ -1311,6 +1340,10 @@ types:
         assert_eq!(config.server.addr, ":40772");
         assert_eq!(config.server.idle_timeout_secs, 5);
         assert_eq!(config.server.subscriber_buffer_chunks, 1024);
+        assert_eq!(
+            config.server.broadcast_capacity_chunks,
+            DEFAULT_BROADCAST_CAPACITY_CHUNKS
+        );
         assert_eq!(config.server.chunk_size_bytes, 65_536);
         assert_eq!(config.server.allowed_cidrs.len(), 2);
         assert_eq!(config.tuners.len(), 2);
@@ -1329,6 +1362,10 @@ types:
         assert_eq!(
             config.server.subscriber_buffer_chunks,
             DEFAULT_SUBSCRIBER_BUFFER_CHUNKS
+        );
+        assert_eq!(
+            config.server.broadcast_capacity_chunks,
+            DEFAULT_BROADCAST_CAPACITY_CHUNKS
         );
         assert_eq!(config.server.chunk_size_bytes, DEFAULT_CHUNK_SIZE_BYTES);
         assert_eq!(
@@ -1408,6 +1445,8 @@ types:
             ("chunk_size_bytes", 187),
             ("chunk_size_bytes", 1_048_577),
             ("subscriber_buffer_chunks", 65_537),
+            ("broadcast_capacity_chunks", 0),
+            ("broadcast_capacity_chunks", 65_537),
         ] {
             let server = format!("{SERVER}\n{field}: {value}\n");
             let issues = Fixture::new(&server, TUNERS, CHANNELS, PIPELINES).issues();

@@ -144,9 +144,10 @@
 //! incomplete trailing packet at EOF is discarded rather than delivered.
 //!
 //! Every subscriber owns a bounded mpsc and a pump task from broadcast to mpsc.
-//! The pump uses `try_send`: a full queue or a `Lagged` broadcast drops **that
-//! subscriber only**, and the broadcast is never blocked by a slow client
-//! (SPEC §7).
+//! The pump uses `try_send`: a full queue drops **that subscriber only**, and
+//! the broadcast is never blocked by a slow client (SPEC §7). A `Lagged`
+//! broadcast resynchronises the subscriber to the newest chunk instead of
+//! dropping it.
 //!
 //! # Replay window
 //!
@@ -191,7 +192,7 @@
 //! The counts are not separate counters but derived from the subscriber lists,
 //! so a subscriber is released exactly once, by the same code ([`detach`]) that
 //! removes its entry — whether it left by dropping the receiver, a closed HTTP
-//! body, a full queue, a `Lagged` broadcast, EOF or a takeover. A `Starting`
+//! body, a full queue, EOF or a takeover. A `Starting`
 //! reservation also counts as one subscriber until it attaches or is released,
 //! so concurrent acquires cannot overshoot a cap.
 
@@ -224,16 +225,10 @@ use crate::tsframe::{TsNormalizer, TS_PACKET_SIZE};
 /// subscriber attaches, the window is larger: see [`Replay`].
 pub const PRELUDE_CHUNKS: usize = 2;
 
-/// Capacity of a session's broadcast ring, in chunks.
+/// Default capacity of a session's broadcast ring, in chunks (SPEC §7).
 ///
-/// SPEC §7 requires the broadcast capacity to be part of the memory budget.
-/// A session holds at most this many chunks here **in addition to**
-/// `server.subscriber_buffer_chunks` chunks per subscriber: with the defaults
-/// (≈64 KiB packet-aligned chunks) that is ≈1 MiB of broadcast buffer plus
-/// ≈64 MiB per subscriber. A subscriber whose pump falls this many chunks behind is
-/// dropped; in practice the pump never waits on the client, so this only
-/// happens if the runtime itself is starved.
-pub const BROADCAST_CAPACITY_CHUNKS: usize = 16;
+/// `server.broadcast_capacity_chunks` overrides it.
+pub use crate::config::DEFAULT_BROADCAST_CAPACITY_CHUNKS;
 
 /// Default time [`SessionManager::acquire`] waits for the first pipeline output
 /// before treating the spawn as failed (SPEC §6.2 readiness).
@@ -721,6 +716,8 @@ struct Session {
     /// packets.
     replay_byte_cap: AtomicUsize,
     next_subscriber_id: AtomicU64,
+    /// Number of times a subscriber's pump resynchronised after lagging.
+    lagged_resyncs: AtomicU64,
     /// Invalidates a pending idle timer; bumped on every new subscriber.
     idle_epoch: AtomicU64,
     /// Peer of the request that reserved this session. While the phase is
@@ -763,6 +760,7 @@ impl Session {
             replay: Mutex::new(Replay::default()),
             replay_byte_cap: AtomicUsize::new(PRELUDE_CHUNKS),
             next_subscriber_id: AtomicU64::new(0),
+            lagged_resyncs: AtomicU64::new(0),
             idle_epoch: AtomicU64::new(0),
             reservation_peer: Mutex::new(None),
             takeover_pending: AtomicBool::new(false),
@@ -3193,7 +3191,7 @@ async fn start_process_tree(
         }
     }
 
-    let (sender, _) = broadcast::channel(BROADCAST_CAPACITY_CHUNKS);
+    let (sender, _) = broadcast::channel(inner.config.server.broadcast_capacity_chunks);
     *lock(&session.broadcaster) = Some(sender.clone());
     let (readiness_tx, readiness_rx) = oneshot::channel();
 
@@ -3568,14 +3566,17 @@ fn spawn_subscriber_pump(inner: Arc<Inner>, session: Arc<Session>, pump: Attache
                         Err(mpsc::error::TrySendError::Closed(_)) => break,
                     },
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        // SPEC §7: a lagging subscriber is dropped alone.
+                        // SPEC §7: the broadcast capacity is finite, but a
+                        // subscriber that falls behind resynchronises to the
+                        // newest chunk instead of losing the stream.
+                        session.lagged_resyncs.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(
                             session_id = session.id,
                             subscriber_id,
                             skipped,
-                            "subscriber lagged; dropping subscriber"
+                            "subscriber lagged; resynchronising to the newest chunk"
                         );
-                        break;
+                        continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
@@ -4707,7 +4708,7 @@ mod tests {
             PipelineMode::Piped,
         ));
         session.set_phase(SessionPhase::Ready);
-        let (sender, _) = broadcast::channel(BROADCAST_CAPACITY_CHUNKS);
+        let (sender, _) = broadcast::channel(DEFAULT_BROADCAST_CAPACITY_CHUNKS);
         *lock(&session.broadcaster) = Some(sender.clone());
 
         // A slow subscriber with a full queue and no reader.
@@ -4771,6 +4772,87 @@ mod tests {
         drop(sender);
         let received = reader.await.expect("reader task");
         assert_eq!(received, chunks * PACKET);
+    }
+
+    #[tokio::test]
+    async fn a_lagging_subscriber_resynchronises_instead_of_dropping() {
+        let dir = TempDir::new().expect("tempdir");
+        let manager = manager(
+            &dir,
+            &tuner_yaml("t0", &["GR"], "true"),
+            &channels_yaml(&[("GR", "27")]),
+            &pipelines_passthrough(),
+            5,
+            188,
+            64,
+        );
+        let inner = Arc::clone(&manager.inner);
+        let session = Arc::new(Session::new(
+            99,
+            SessionKey {
+                tuner: "t0".to_string(),
+                type_name: "GR".to_string(),
+                channel: "27".to_string(),
+            },
+            PipelineMode::Piped,
+        ));
+        session.set_phase(SessionPhase::Ready);
+        // Tiny broadcast ring so a burst of chunks overflows it immediately.
+        let (sender, _) = broadcast::channel(2);
+        *lock(&session.broadcaster) = Some(sender.clone());
+
+        let (tx, mut rx) = mpsc::channel(64);
+        lock(&session.users).push(subscriber(1, 0));
+        spawn_subscriber_pump(
+            Arc::clone(&inner),
+            Arc::clone(&session),
+            AttachedPump {
+                broadcast_rx: sender.subscribe(),
+                tx,
+                prelude: Vec::new(),
+                subscriber_id: 1,
+            },
+        );
+
+        // The pump task cannot run between these synchronous sends, so its
+        // receiver lags far behind the 2-chunk ring.
+        for index in 0..6u8 {
+            session.emit(&sender, Bytes::from(packet(index)));
+        }
+        session.emit(&sender, Bytes::from(packet(0x7F)));
+        tokio::task::yield_now().await;
+
+        let mut chunks = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_newest = false;
+        while !saw_newest {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(chunk)) => {
+                    saw_newest = chunk[1] == 0x7F;
+                    chunks.push(chunk);
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            saw_newest,
+            "the subscriber must receive the newest chunk after lagging: {}",
+            chunks.len()
+        );
+        assert_eq!(
+            lock(&session.users).len(),
+            1,
+            "the lagging subscriber must not be dropped"
+        );
+        assert!(
+            session.lagged_resyncs.load(Ordering::Relaxed) > 0,
+            "the lag must be counted"
+        );
+
+        session.close_broadcast();
+        drop(sender);
+        manager.shutdown().await;
     }
 
     #[tokio::test]
