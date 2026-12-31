@@ -640,12 +640,14 @@ fn validate_server(server: &ServerConfig, issues: &mut Vec<Issue>) {
             format!("must be at most {MAX_IDLE_TIMEOUT_SECS}"),
         ));
     }
-    // One subscriber's worst-case reservation must fit the total budget.
+    // One subscriber's worst-case queue and one session's broadcast ring must
+    // each fit the total budget.
     // Only checked when the inputs are themselves in range, so an out-of-range
     // value does not also produce a misleading cross-field issue. Checked
     // arithmetic: an overflowing product exceeds any `usize` budget.
     if (MIN_CHUNK_SIZE_BYTES..=MAX_CHUNK_SIZE_BYTES).contains(&server.chunk_size_bytes)
         && (1..=MAX_SUBSCRIBER_BUFFER_CHUNKS).contains(&server.subscriber_buffer_chunks)
+        && (1..=MAX_BROADCAST_CAPACITY_CHUNKS).contains(&server.broadcast_capacity_chunks)
         && server.max_subscriber_buffer_bytes > 0
     {
         let aligned = (server.chunk_size_bytes / 188 * 188).max(188);
@@ -665,6 +667,25 @@ fn validate_server(server: &ServerConfig, issues: &mut Vec<Issue>) {
                 format!(
                     "must be at least packet_aligned(chunk_size_bytes) * subscriber_buffer_chunks ({aligned} * {} overflows usize)",
                     server.subscriber_buffer_chunks
+                ),
+            )),
+        }
+        match aligned.checked_mul(server.broadcast_capacity_chunks) {
+            Some(ring) if ring <= server.max_subscriber_buffer_bytes => {}
+            Some(ring) => issues.push(Issue::new(
+                "server.yml",
+                "max_subscriber_buffer_bytes",
+                format!(
+                    "must be at least packet_aligned(chunk_size_bytes) * broadcast_capacity_chunks ({aligned} * {} = {ring})",
+                    server.broadcast_capacity_chunks
+                ),
+            )),
+            None => issues.push(Issue::new(
+                "server.yml",
+                "max_subscriber_buffer_bytes",
+                format!(
+                    "must be at least packet_aligned(chunk_size_bytes) * broadcast_capacity_chunks ({aligned} * {} overflows usize)",
+                    server.broadcast_capacity_chunks
                 ),
             )),
         }
@@ -1456,7 +1477,7 @@ types:
         // The bounds themselves are accepted.
         let server = format!(
             "{SERVER}\nchunk_size_bytes: 188\nsubscriber_buffer_chunks: 65536\n\
-             max_subscriber_buffer_bytes: {}\n",
+             broadcast_capacity_chunks: 65536\nmax_subscriber_buffer_bytes: {}\n",
             188usize * 65_536
         );
         Fixture::new(&server, TUNERS, CHANNELS, PIPELINES)
@@ -1482,6 +1503,16 @@ types:
         );
         let issues = Fixture::new(&server, TUNERS, CHANNELS, PIPELINES).issues();
         assert_issue_contains(&issues, "max_subscriber_buffer_bytes");
+
+        // The broadcast ring also has to fit the budget: with the default
+        // 256 chunks of 188 bytes a 1000-byte budget is too small.
+        let server = format!(
+            "{SERVER}\nchunk_size_bytes: 188\nbroadcast_capacity_chunks: 256\n\
+             max_subscriber_buffer_bytes: 1000\n"
+        );
+        let issues = Fixture::new(&server, TUNERS, CHANNELS, PIPELINES).issues();
+        assert_issue_contains(&issues, "max_subscriber_buffer_bytes");
+        assert_issue_contains(&issues, "broadcast_capacity_chunks");
     }
 
     #[test]

@@ -70,7 +70,7 @@ child_env: {}                        # 子プロセスの追加環境変数（PA
   - `max_subscribers_per_session` は 1 セッションあたりの同時購読者数。
   - `max_subscribers_per_ip` は 1 クライアント IP が**全セッション合計**で持てる購読者数。TCP 接続元 IP で数え、`X-Forwarded-For` は無視する（クライアントが詐称できるため）。
   - `max_sessions` は同時に存在するセッションオブジェクト数（登録中の `Starting` / `Stopping` も含む）。奪取で退避した victim はレジストリから外れた時点で数えない（その購読者は EOF に向かう途中であり、置換の予約を妨げないため）。
-  - `max_subscriber_buffer_bytes` は全購読者キューの合計バイト上限。1 購読者は `chunk_size_bytes × subscriber_buffer_chunks`（既定 ≈64 MiB）を worst-case で予約する。既定 2 GiB は 32 購読者分にあたり、`max_subscribers_per_session: 32` と同じなので通常は per-session 上限の方が先に効く。この予算は「最悪ケースの予約」であり実使用量ではない（実際のキューはクライアントに配信中の分しか持たない）ため、2 GiB の予約は一般的なホストで許容できる。より多くの同時視聴が必要なら `max_subscriber_buffer_bytes` を上げ、メモリが制約されたホストでは `subscriber_buffer_chunks` を下げる。
+  - `max_subscriber_buffer_bytes` は全購読者キューと各セッションの broadcast ring の合計バイト上限。1 購読者は `chunk_size_bytes × subscriber_buffer_chunks`（既定 ≈64 MiB）、1 セッションは `chunk_size_bytes × broadcast_capacity_chunks`（既定 ≈16 MiB）を worst-case で予約する。既定 2 GiB は 32 購読者分（≈64 MiB × 32）にあたり、`max_subscribers_per_session: 32` と同じなので通常は per-session 上限の方が先に効く（ring も計上するため既定では 31 購読者 + 1 セッションの ring が上限）。この予算は「最悪ケースの予約」であり実使用量ではない（実際のキューはクライアントに配信中の分しか持たない）ため、2 GiB の予約は一般的なホストで許容できる。より多くの同時視聴が必要なら `max_subscriber_buffer_bytes` を上げ、メモリが制約されたホストでは `subscriber_buffer_chunks` / `broadcast_capacity_chunks` を下げる。
   - 上限を超えたストリーム要求は **429**（`{"code":429,"reason":"Too Many Requests"}`）。既存の購読者・セッションには影響しない。判定はチューナー選定より前（新規セッションは予約時、既存セッションへの参加は attach 時）に行うため、通常はチューナーを起動しない。
 - `tuner_startup_probe_ms` は `routes` を持つチャンネルの**起動 probe 窓**（ミリ秒、既定 1000、1 以上、上限 10000）。詳細は §6.4。
   - 窓内に最初のデータが来れば起動成功。窓内にデータ無しでプロセスが終了すれば起動失敗として次の route を試す。
@@ -364,10 +364,10 @@ mirakc-BS4K の `channels[].routes` 互換。`routes` を持つチャンネル�
     | `max_subscribers_per_session` | `32` | 1 セッションあたりの同時購読者数 |
     | `max_subscribers_per_ip` | `16` | 1 クライアント IP が全セッション合計で持てる購読者数（TCP 接続元で数え、`X-Forwarded-For` は無視） |
     | `max_sessions` | `16` | 同時に存在するセッション数（登録中の `Starting` / `Stopping` も含む） |
-    | `max_subscriber_buffer_bytes` | `2147483648`（2 GiB） | 全購読者キューの合計バイト上限 |
+    | `max_subscriber_buffer_bytes` | `2147483648`（2 GiB） | 全購読者キュー + セッションの broadcast ring の合計バイト上限 |
     | `broadcast_capacity_chunks` | `256` | セッション共有の broadcast ring 容量（chunks、1..=65536）。Lagged 時は切断せず resync |
   - `max_sessions: 1` 相当の「1 チューナー 1 セッション」は既存の不変条件（`(tuner, type, channel)` ごとに 1 プロセス木、1 チャンネル 1 セッション）で保証されているため、`max_sessions_per_tuner` という独立フィールドは設けない。
-  - 購読者 1 人は `chunk_size_bytes × subscriber_buffer_chunks`（既定 65536 × 1024 ≈ 64 MiB）を worst-case で予約する。既定 2 GiB は 32 購読者分にあたり、`max_subscribers_per_session: 32` と同じなので通常は per-session 上限の方が先に効く。この予算は「最悪ケースの予約」であり実使用量ではない（実際のキューはクライアントに配信中の分しか持たない）ため、2 GiB の予約は一般的なホストで許容できる。メモリが制約されたホストでは `max_subscriber_buffer_bytes` をさらに上げるか `subscriber_buffer_chunks` を下げる。
+  - 購読者 1 人は `chunk_size_bytes × subscriber_buffer_chunks`（既定 65536 × 1024 ≈ 64 MiB）、セッション 1 個は `chunk_size_bytes × broadcast_capacity_chunks`（既定 ≈16 MiB）を worst-case で予約する。既定 2 GiB は 32 購読者分にあたり、`max_subscribers_per_session: 32` と同じなので通常は per-session 上限の方が先に効く（ring を計上すると 31 購読者 + 1 セッションで既定予算に達する）。この予算は「最悪ケースの予約」であり実使用量ではない（実際のキューはクライアントに配信中の分しか持たない）ため、2 GiB の予約は一般的なホストで許容できる。メモリが制約されたホストでは `max_subscriber_buffer_bytes` をさらに上げるか `subscriber_buffer_chunks` / `broadcast_capacity_chunks` を下げる。
   - 上限は acquire 時にセッションレジストリのロック下で判定する（新規セッションは `reserve`、既存セッションへの参加は `attach`）。超過した要求は **429** `{"code":429,"reason":"Too Many Requests"}` を返し、既存の購読者はそのまま配信を続ける。参加の拒否は spawn 前に決まるため、拒否された要求がチューナーを起動することはない。
   - カウンタは別カウンタではなく購読者リストから導出する。購読解除（クライアントの切断 / EOF / idle / 奪取による停止）は購読者エントリを消す同じ経路で行われるため、二重減算も取りこぼしもない。
   - 予約中（`Starting`）のセッションは、まだ購読者がいなくても 1 人分として数える。これにより並行 acquire が同じ最後の 1 枠を同時に通過できない。

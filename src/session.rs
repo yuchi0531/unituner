@@ -1107,6 +1107,14 @@ impl Inner {
             .saturating_mul(self.config.server.subscriber_buffer_chunks.max(1))
     }
 
+    /// Bytes a session reserves for its broadcast ring, shared by every
+    /// subscriber: the packet-aligned chunk size times
+    /// `broadcast_capacity_chunks`.
+    fn broadcast_ring_bytes(&self) -> usize {
+        packet_aligned_chunk_size(self.config.server.chunk_size_bytes.max(1))
+            .saturating_mul(self.config.server.broadcast_capacity_chunks.max(1))
+    }
+
     /// Counts session objects in the registry, including `Starting` and
     /// `Stopping` ones (SPEC §7 `max_sessions`). A `Starting` reservation is
     /// registered before the spawn, so it is counted too — two concurrent
@@ -1165,15 +1173,26 @@ impl Inner {
                 return Err(AcquireError::TooManySubscribersForIp);
             }
         }
-        // Reserve the worst-case queue for every subscriber, so
-        // `max_subscribers_per_session` queues can never sum past the budget.
+        // Reserve the worst-case queue for every subscriber and the shared
+        // broadcast ring for every session, so neither can sum past the budget.
         let cost = self.subscriber_buffer_bytes();
+        let ring = self.broadcast_ring_bytes();
         let leaving = replacing.map_or(0, |victim| victim.users_len());
         let reserved = self
             .count_subscribers(state, None)
             .saturating_sub(leaving)
             .saturating_add(1);
-        if reserved.saturating_mul(cost) > server.max_subscriber_buffer_bytes {
+        // A reservation creates a new session (and its ring); joining an
+        // existing session reuses its ring. A takeover reuses the victim's slot.
+        let ring_sessions = state
+            .sessions
+            .len()
+            .saturating_sub(usize::from(replacing.is_some()))
+            .saturating_add(usize::from(session.is_none()));
+        let total = reserved
+            .saturating_mul(cost)
+            .saturating_add(ring_sessions.saturating_mul(ring));
+        if total > server.max_subscriber_buffer_bytes {
             return Err(AcquireError::TooManySubscribers);
         }
         Ok(())
@@ -3568,14 +3587,26 @@ fn spawn_subscriber_pump(inner: Arc<Inner>, session: Arc<Session>, pump: Attache
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         // SPEC §7: the broadcast capacity is finite, but a
                         // subscriber that falls behind resynchronises to the
-                        // newest chunk instead of losing the stream.
-                        session.lagged_resyncs.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(
-                            session_id = session.id,
-                            subscriber_id,
-                            skipped,
-                            "subscriber lagged; resynchronising to the newest chunk"
-                        );
+                        // newest chunk instead of losing the stream. Only the
+                        // first resync of a session is warned, so a receiver
+                        // that keeps lagging cannot flood the log.
+                        let resyncs = session.lagged_resyncs.fetch_add(1, Ordering::Relaxed) + 1;
+                        if resyncs == 1 {
+                            tracing::warn!(
+                                session_id = session.id,
+                                subscriber_id,
+                                skipped,
+                                "subscriber lagged; resynchronising to the newest chunk"
+                            );
+                        } else {
+                            tracing::debug!(
+                                session_id = session.id,
+                                subscriber_id,
+                                skipped,
+                                resyncs,
+                                "subscriber lagged; resynchronising to the newest chunk"
+                            );
+                        }
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -6180,8 +6211,9 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let path = fixture(&dir, "stream.bin", &[packet(0x11), packet(0x22)]);
         let tuners = tuner_yaml("t0", &["GR"], &streaming_command(&path));
-        // One queue costs 188 × 8 = 1504 bytes; a 3008-byte budget fits two.
-        let server = "addr: \":40772\"\nidle_timeout_secs: 30\nchunk_size_bytes: 188\nsubscriber_buffer_chunks: 8\nmax_subscriber_buffer_bytes: 3008\n";
+        // One queue costs 188 × 8 = 1504 bytes and the ring 188 × 8 = 1504;
+        // a 4512-byte budget fits the ring plus two subscribers.
+        let server = "addr: \":40772\"\nidle_timeout_secs: 30\nchunk_size_bytes: 188\nsubscriber_buffer_chunks: 8\nbroadcast_capacity_chunks: 8\nmax_subscriber_buffer_bytes: 4512\n";
         let manager = manager_with_server(
             &dir,
             server,
