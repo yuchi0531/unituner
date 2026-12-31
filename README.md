@@ -189,13 +189,14 @@ types:
 スキャン結果は `--config-dir` 直下の `services.json` に保存される。起動時はこれを読み、`/api/services` とサービスストリームをチューナー起動なしで提供する。
 
 ```json
-{"version":1,"fingerprint":"0123456789abcdef","generated_at":"2026-11-09T12:34:56.789Z","services":[...]}
+{"version":1,"fingerprint":"0123456789abcdef","generated_at":"2026-11-09T12:34:56.789Z","partial":false,"services":[...]}
 ```
 
 - `version` は現在 `1`。未知のバージョン・破損 JSON・欠落は警告して通常スキャンにフォールバックし、成功後に上書きする。起動は失敗しない。
+- `partial` は再試行が残ったまま書いたかどうか（既定 `false`、旧ファイルに無ければ `false` 扱い）。`true` なら起動時にキャッシュを復元しつつスキャンを続行する。`false` なら起動時にスキャンをスキップする。
 - `fingerprint` は**有効な** `channels.yml` エントリ（`type` / `channel` / `extra-args` / `routes` と route ごとの上書き）を `(type, channel)` 順に正規化して FNV-1a 64 でハッシュしたもの。`disabled` エントリと `tuners.yml` は含まない。
 - チャンネルの追加・削除・disable、`routes` / `extra-args` の変更はフィンガープリントを変え、次回起動時に自動再スキャンする。放送再編でサービス名/SID だけが変わった場合は自動検出されない。
-- **無期限キャッシュ**。時間では失効しない。フィンガープリント変更か、web UI の **Re-scan** ボタン（`POST /webui/api/services/scan`）でだけ置き換わる。有効なキャッシュがある再起動では、前回 busy だったチャンネルの再試行は行わない。
+- **無期限キャッシュ**。時間では失効しない。フィンガープリント変更か、web UI の **Re-scan** ボタン（`POST /webui/api/services/scan`）でだけ置き換わる。`partial: false` の有効なキャッシュがある再起動では、前回 busy だったチャンネルの再試行は行わない。`partial: true` のキャッシュは復元してスキャンを続行する。
 - 書き込みは `services.json.tmp` → `fsync` → `rename` で原子的。Unix では `0600` で作成し、既存のモードを保持する。書き込み失敗は警告のみで、メモリ上のサービス表は有効なまま。
 - `services: []` も「スキャン対象が無かった」という有効な結果として扱う。ただし**全チャンネルがチューナー起動失敗**で表が空の場合は、空キャッシュを書かない（次回起動時に再プローブする）。
 - 手動 Re-scan は有効チャンネルを 1 パスだけスキャンし、削除/disable されたチャンネルのレコードを落とす。busy・無信号・チューナー起動失敗のチャンネルは以前のレコードを保持する。`channels.yml` は変更しない。
@@ -433,9 +434,10 @@ Found 1 channels for 24
 - 有効なチューナーが複数ある type では、その台数を上限に並列でスキャンする（1 台なら従来どおり直列）。busy / 奪取されたチャンネルはそのパスを塞がず、再試行キューに回る。
 - PAT・PMT・SDT-actual・NIT-actual が揃ったチャンネルは、`scan_channel_timeout_secs`（既定 60 秒）の予算を待たずに終了する（SPEC §8.1）。
 - busy / 利用者に奪取されたチャンネルだけを 30 秒 → 60 秒 → 120 秒 → 240 秒 → 300 秒（上限）の backoff で再試行する。無信号・チューナー不在（`no tuner for type`）・起動失敗（`tuner failed to start`）は再試行しない（待っても状態が変わらず spin するだけ）。
+- 再試行パスは `STARTUP_RETRY_LIMIT`（10 回）で打ち切り、partial キャッシュ（`partial: true`）を書いて `startup scan giving up` を info で出して終了する。このキャッシュは次回起動で復元されるがスキップされず、スキャンが続行する。
 - 1 パスで 1 チャンネル以上を試し、そのすべてが `NoTuner` / `TunerFailed` / `Failed` だった場合は、そのパスの終わりに `every channel failed to start its tuner; check tuners.yml (command/device path)` を 1 回 warn する（一部だけの失敗や 0 チャンネルでは出さない）。
 - チューナーが 1 台も起動できなかった初回パスでは、空の `services.json` を「有効なキャッシュ」として書かない（次回起動時に再プローブする）。
-- 最初のパスで 1 件以上見つかった、または再試行対象が残らない場合に `services.json` を書く。以後の再試行パスは表が変わったときだけ更新する。全チャンネル busy の初回パスでは空キャッシュを書かない。
+- 最初のパスで 1 件以上見つかった、または再試行対象が残らない場合に `services.json` を書く。再試行が残っているときは `partial: true` で書き、`retry.is_empty()` で書き直すときは `partial: false` で上書きする。以後の再試行パスは表が変わったときだけ更新する。全チャンネル busy の初回パスでは空キャッシュを書かない。
 - サービス表は削除しないため、失敗したチャンネルは前回の内容を保持する（ただし起動時の完了パス後、設定から消えたチャンネルのレコードは落とす）。
 - サーバのシャットダウン時に停止する。
 
@@ -514,7 +516,7 @@ PX-S1UD（ISDB-T、単一チューナー）+ recisdb + arib-b25-stream-test の�
 - pipeline は tuner stdout を byte-for-byte で受け、必ず TS を出力する。TLV/MMT → TS 変換は pipeline の責務で、unituner は pipeline 後の TS だけを pump で正規化する。TLV を TS 正規化してから pipeline に渡す構成は不可。`dantto4k` / `mmt2ts` とその前段の `b61dec-remote` は TLV 入力前提。
 - web UI に認証はない。`allowed_cidrs` と `allowed_hosts` のみで、設定編集と再起動ができるため実質的に遠隔操作面になる。信頼できる LAN に置くこと。
 - `services.json` が無い初回起動やキャッシュ無効時、スキャンが完了するまで `/api/services/{id}/stream` は 404 になりうる（有効なキャッシュがあれば起動直後から配信できる）。
-- `services.json` は無期限キャッシュ。放送再編（サービス名/SID の変更）はフィンガープリントを変えないため自動検出されず、web UI の **Re-scan** が必要。busy だったチャンネルは、キャッシュが書かれた後の再起動では再試行されない。
+- `services.json` は無期限キャッシュ。放送再編（サービス名/SID の変更）はフィンガープリントを変えないため自動検出されず、web UI の **Re-scan** が必要。busy だったチャンネルは `partial: false` のキャッシュが書かれた後の再起動では再試行されない（`partial: true` なら再試行される）。
 - スキャンは専用の大型購読バッファを持たず、通常購読者と同じ `subscriber_buffer_chunks` を使う（SPEC §8 の専用バッファ要件は未実装）。
 - スキャンの SDT 完了後の猶予（1.5 秒）は時間の上限であり保証ではない。SDT 完了から 1.5 秒以内に NIT-actual が送出されない多重では、そのチャンネルの network id は SDT の `original_network_id` 由来になる。
 - DRCS グリフからデコードしたサービス名は U+FFFD になる（DRCS は Unicode に対応付けがない）。

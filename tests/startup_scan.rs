@@ -12,11 +12,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use unituner::config::Config;
-use unituner::scan::startup_scan;
+use unituner::scan::{startup_scan, startup_scan_with};
 use unituner::services::{
-    load_service_cache, read_service_cache, service_fingerprint, write_service_cache, ServiceTable,
+    load_service_cache, read_service_cache, service_fingerprint, write_service_cache,
+    write_service_cache_with_partial, ServiceTable,
 };
-use unituner::session::{SessionManager, SessionPhase};
+use unituner::session::{SessionManager, SessionPhase, TunerUser};
 use unituner::si::crc32_mpeg2;
 use unituner::tsframe::TS_PACKET_SIZE;
 
@@ -1321,6 +1322,8 @@ async fn startup_scan_persists_the_cache_and_a_restart_restores_it() {
         .expect("read")
         .expect("present");
     assert_eq!(cache.version, 1);
+    assert!(!cache.partial, "a complete pass writes partial = false");
+    assert_eq!(value["partial"], false);
     assert_eq!(cache.services, manager.services().snapshot());
 
     // A restart only has the file: build the table from it, as `serve` does.
@@ -1489,5 +1492,157 @@ async fn a_wrong_version_cache_falls_back_to_a_scan_and_rewrites_it() {
         .expect("present");
     assert_eq!(cache.version, 1, "the scan rewrites the supported version");
     assert_eq!(cache.services.len(), 2);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_pass_with_a_busy_channel_writes_a_partial_cache() {
+    // Two GR tuners and two channels, with one tuner held by a viewer: one
+    // channel is scanned and the other is Busy, so the first pass writes a
+    // partial cache while the retry is pending.
+    let fixture = Fixture::new(&tuners("true", "true"), "");
+    let ts = fixture.write_ts("mux.ts", &core_multiplex(SERVICES_27, true, true));
+    let command = streaming_command(&ts);
+    std::fs::write(
+        fixture.path.join("tuners.yml"),
+        format!(
+            "- name: a\n  types: [GR]\n  command: '{command}'\n\
+             - name: b\n  types: [GR]\n  command: '{command}'\n"
+        ),
+    )
+    .expect("rewrite tuners.yml");
+    std::fs::write(
+        fixture.path.join("channels.yml"),
+        format!("{GOOD_CHANNEL}{SECOND_CHANNEL}"),
+    )
+    .expect("write channels.yml");
+
+    let manager = fixture.manager();
+    // A viewer holds one tuner, so the scan cannot get both channels.
+    let viewer = manager
+        .acquire("GR", "99", TunerUser::new("viewer", 0), None, true)
+        .await
+        .expect("the viewer must hold a tuner");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(startup_scan(
+        manager.clone(),
+        fixture.config(),
+        fixture.path.clone(),
+        shutdown_rx,
+    ));
+
+    // The first pass writes the partial cache while the retry is still pending
+    // (it then sleeps for the 30 s backoff, so wait for the file).
+    let cache_path = fixture.path.join("services.json");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !cache_path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the partial cache was not written: sessions={:?}",
+            manager.sessions_snapshot()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let cache = read_service_cache(&fixture.path)
+        .expect("read")
+        .expect("present");
+    assert!(cache.partial, "a pass with a pending retry is partial");
+    assert_eq!(cache.services.len(), 2, "one channel was cached");
+    let cached_channels: Vec<&(String, String)> = cache
+        .services
+        .iter()
+        .filter_map(|record| record.channel.as_ref())
+        .collect();
+    assert!(
+        cached_channels
+            .iter()
+            .all(|(_, channel)| channel == &cached_channels[0].1),
+        "the partial cache holds only the successful channel: {cached_channels:?}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the startup scan stopped")
+        .expect("startup scan task");
+    drop(viewer);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_partial_cache_is_restored_but_the_scan_continues() {
+    let fixture = cacheable_fixture();
+    let fingerprint = service_fingerprint(&fixture.config().channels);
+    write_service_cache_with_partial(&fixture.path, &fingerprint, &ServiceTable::new(), true)
+        .expect("write partial cache");
+
+    // Every command leaves a marker: a partial cache must not skip the scan.
+    let marker = fixture.path.join("spawned");
+    let ts = fixture.path.join("mux.ts");
+    let command = format!(
+        "sh -c \"touch {}; cat {}; sleep 30\"",
+        marker.display(),
+        ts.display()
+    );
+    std::fs::write(fixture.path.join("tuners.yml"), tuners(&command, &command))
+        .expect("rewrite tuners.yml");
+
+    let manager = fixture.manager();
+    run_startup(&fixture, manager.clone()).await;
+
+    assert!(
+        marker.exists(),
+        "a partial cache must not skip the scan: sessions={:?}",
+        manager.sessions_snapshot()
+    );
+    assert_eq!(manager.services().list().len(), 2);
+    let cache = read_service_cache(&fixture.path)
+        .expect("read")
+        .expect("present");
+    assert!(
+        !cache.partial,
+        "a scan that finishes without retries writes partial = false"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_startup_scan_gives_up_after_the_retry_limit_and_keeps_a_partial_cache() {
+    let fixture = cacheable_fixture();
+    let manager = fixture.manager();
+    // The only GR tuner is held by a viewer, so every pass is Busy.
+    let viewer = manager
+        .acquire(
+            "GR",
+            "99",
+            TunerUser::new("viewer", 0),
+            Some("good".to_string()),
+            true,
+        )
+        .await
+        .expect("the viewer must hold the tuner");
+
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(startup_scan_with(
+        manager.clone(),
+        fixture.config(),
+        fixture.path.clone(),
+        shutdown_rx,
+        |_| Duration::ZERO,
+    ));
+    tokio::time::timeout(Duration::from_secs(20), task)
+        .await
+        .expect("the scan gave up instead of retrying forever")
+        .expect("startup scan task");
+
+    let cache = read_service_cache(&fixture.path)
+        .expect("read")
+        .expect("present");
+    assert!(cache.partial, "giving up leaves a partial cache");
+    assert!(cache.services.is_empty());
+
+    drop(viewer);
     manager.shutdown().await;
 }

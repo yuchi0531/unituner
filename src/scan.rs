@@ -136,8 +136,8 @@ use tokio::time::Instant;
 
 use crate::config::{Config, ConfigError};
 use crate::services::{
-    read_service_cache, service_fingerprint, write_service_cache, ServiceRecord, ServiceTable,
-    SERVICE_CACHE_FILE, SERVICE_CACHE_VERSION,
+    read_service_cache, service_fingerprint, write_service_cache, write_service_cache_with_partial,
+    ServiceRecord, ServiceTable, SERVICE_CACHE_FILE, SERVICE_CACHE_VERSION,
 };
 use crate::session::{SessionManager, SessionTap, TunerUser, SCAN_PRIORITY};
 use crate::si::{SdtInfo, SiEvent, SiParser, TableCompleteness};
@@ -186,6 +186,14 @@ pub const STARTUP_RETRY_INITIAL: Duration = Duration::from_secs(30);
 
 /// Upper bound of the startup-scan retry backoff.
 pub const STARTUP_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// Maximum number of retry passes of the startup scan.
+///
+/// A tuner held by a recording can keep a channel busy for hours; without a
+/// bound the scan would retry forever and never settle on a cache. After this
+/// many retry passes it writes a partial cache (`partial: true`) and stops;
+/// the next boot still rescans because the cache is partial.
+pub const STARTUP_RETRY_LIMIT: usize = 10;
 
 /// Service types kept in `channels.yml` and the service table (SPEC §8.1):
 /// digital TV, digital audio, temporary video, engineering, promotion, 4K and
@@ -2132,10 +2140,14 @@ struct PassSummary {
 /// Scans every enabled `channels.yml` entry once and retries the skipped ones
 /// with exponential backoff until `shutdown` fires (SPEC §8, §8.2).
 ///
-/// * A valid `services.json` (matching schema version + fingerprint) makes the
-///   whole scan a no-op: the cached services are restored and no tuner is
-///   touched. There is no expiry; only a fingerprint change or a manual
-///   re-scan replaces it.
+/// * A valid `services.json` (matching schema version + fingerprint) with
+///   `partial: false` makes the whole scan a no-op: the cached services are
+///   restored and no tuner is touched. There is no expiry; only a fingerprint
+///   change or a manual re-scan replaces it.
+/// * A matching cache with `partial: true` is restored but the scan still runs:
+///   the restored records stay in the table (upserts only) and busy channels
+///   are retried. This lets a previous boot that gave up (or shut down) never
+///   hide its unscanned channels forever.
 /// * Each channel runs through [`scan_channel`] at [`SCAN_PRIORITY`], so a user
 ///   request always wins and a busy tuner is skipped rather than preempted.
 /// * The per-channel budget is `server.scan_channel_timeout_secs`
@@ -2146,11 +2158,12 @@ struct PassSummary {
 /// * Entries are only ever upserted, never cleared, so a failed channel keeps
 ///   whatever the previous pass (or an HTTP scan) put in the table.
 /// * The cache is written after the first pass that either found a service or
-///   had nothing left to retry. Later retry passes rewrite it only when the
-///   table actually changed. A pass interrupted by shutdown or a dropped
-///   progress receiver never writes. Once written, the cache is authoritative
-///   until the fingerprint changes or the WebUI Re-scan runs (busy channels are
-///   not retried across a restart).
+///   had nothing left to retry. While a retry is pending the snapshot is marked
+///   `partial: true`; once nothing is left to retry it is rewritten with
+///   `partial: false`. Later retry passes rewrite it only when the table
+///   actually changed. A pass interrupted by shutdown or a dropped progress
+///   receiver never writes. After [`STARTUP_RETRY_LIMIT`] retry passes the scan
+///   gives up, keeps the partial cache and returns.
 ///
 /// The task owns no processes: [`scan_channel`] releases each session before
 /// returning, and the shutdown signal is observed before every channel.
@@ -2158,14 +2171,28 @@ pub async fn startup_scan(
     manager: SessionManager,
     config: Arc<Config>,
     config_dir: PathBuf,
+    shutdown: watch::Receiver<bool>,
+) {
+    startup_scan_with(manager, config, config_dir, shutdown, retry_delay).await
+}
+
+/// [`startup_scan`] with an injectable backoff, so a test can drive the retry
+/// limit without waiting minutes.
+pub async fn startup_scan_with(
+    manager: SessionManager,
+    config: Arc<Config>,
+    config_dir: PathBuf,
     mut shutdown: watch::Receiver<bool>,
+    delay_for: fn(usize) -> Duration,
 ) {
     let fingerprint = service_fingerprint(&config.channels);
     let table = manager.services();
 
     match read_service_cache(&config_dir) {
         Ok(Some(cache))
-            if cache.version == SERVICE_CACHE_VERSION && cache.fingerprint == fingerprint =>
+            if cache.version == SERVICE_CACHE_VERSION
+                && cache.fingerprint == fingerprint
+                && !cache.partial =>
         {
             // Restoring here keeps the function self-contained: a caller that
             // did not preload the cache (a test, or a future entry point) still
@@ -2173,6 +2200,18 @@ pub async fn startup_scan(
             table.restore(cache.services);
             tracing::info!("startup scan skipped: service cache is valid");
             return;
+        }
+        Ok(Some(cache))
+            if cache.version == SERVICE_CACHE_VERSION && cache.fingerprint == fingerprint =>
+        {
+            // A partial cache (a previous boot had busy channels, or gave up)
+            // is restored but never skips the scan: busy channels must get
+            // another chance. The restored records are kept (upsert only).
+            table.restore(cache.services);
+            tracing::info!(
+                services = table.len(),
+                "startup scan: partial service cache restored, scanning continues"
+            );
         }
         Ok(Some(cache)) if cache.version != SERVICE_CACHE_VERSION => {
             tracing::warn!(
@@ -2210,6 +2249,7 @@ pub async fn startup_scan(
     );
 
     let mut pass = 0usize;
+    let mut retries_done = 0usize;
     let mut cache_written = false;
     loop {
         if stopped(&shutdown) {
@@ -2247,22 +2287,23 @@ pub async fn startup_scan(
         // has an empty service list). A first pass that was entirely busy keeps
         // retrying instead of persisting an empty cache that a later boot would
         // accept as valid.
+        // A pass that still has retries left is written as a *partial* cache:
+        // it is restored on the next boot but does not skip the scan, so busy
+        // channels are retried there. "Nothing left to retry" is only a
+        // legitimate empty answer when no tuner failed to start: a config whose
+        // tuner is missing must be re-probed on the next boot, not remembered
+        // as empty forever.
+        let partial = !retry.is_empty();
         let should_write = if cache_written {
             summary.found > 0 && before != table.snapshot()
         } else {
-            // The first cache is written only once the pass is final (nothing
-            // left to retry): a partial first pass must not persist a cache a
-            // later boot would accept while busy channels are still pending.
-            // "Nothing left to retry" is only a legitimate empty answer when no
-            // tuner failed to start: a config whose tuner is missing must be
-            // re-probed on the next boot, not remembered as empty forever.
-            retry.is_empty() && (summary.found > 0 || summary.hard_failures == 0)
+            summary.found > 0 || (retry.is_empty() && summary.hard_failures == 0)
         };
         if should_write {
             // Drop records of channels that are no longer enabled. Busy or
             // no-signal channels are still enabled, so their records survive.
             retain_enabled_channels(table, &config);
-            match write_service_cache(&config_dir, &fingerprint, table) {
+            match write_service_cache_with_partial(&config_dir, &fingerprint, table, partial) {
                 Ok(()) => {
                     cache_written = true;
                     tracing::info!(
@@ -2284,9 +2325,28 @@ pub async fn startup_scan(
             return;
         }
 
+        if retries_done >= STARTUP_RETRY_LIMIT {
+            // A tuner held for hours keeps these channels busy: stop retrying
+            // and leave the partial cache (written above) for the next boot.
+            retain_enabled_channels(table, &config);
+            if let Err(error) =
+                write_service_cache_with_partial(&config_dir, &fingerprint, table, true)
+            {
+                tracing::warn!(%error, "failed to write services.json");
+            }
+            tracing::info!(
+                pass,
+                retries = retries_done,
+                pending = pending.len(),
+                "startup scan giving up"
+            );
+            return;
+        }
+
         pending = retry;
         pass += 1;
-        let delay = retry_delay(pass - 1);
+        retries_done += 1;
+        let delay = delay_for(pass - 1);
         tracing::debug!(
             retry = pending.len(),
             delay_secs = delay.as_secs(),

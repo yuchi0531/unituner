@@ -913,6 +913,11 @@ pub struct ServiceCache {
     pub fingerprint: String,
     /// RFC3339 UTC time the snapshot was written.
     pub generated_at: String,
+    /// Whether this snapshot was written while a retry pass was still pending.
+    /// A partial cache is restored at startup but does not skip the scan; old
+    /// files without the field mean `false` (a complete cache).
+    #[serde(default)]
+    pub partial: bool,
     /// The services, in [`ServiceTable::snapshot`] order.
     pub services: Vec<ServiceRecord>,
 }
@@ -951,6 +956,7 @@ pub fn load_service_cache(config_dir: &Path) -> ServiceTable {
             tracing::info!(
                 services = cache.services.len(),
                 generated_at = %cache.generated_at,
+                partial = cache.partial,
                 "restored services.json"
             );
             table.restore(cache.services);
@@ -1051,6 +1057,18 @@ pub fn write_service_cache(
     fingerprint: &str,
     table: &ServiceTable,
 ) -> Result<(), String> {
+    write_service_cache_with_partial(config_dir, fingerprint, table, false)
+}
+
+/// Like [`write_service_cache`], marking the snapshot as partial (`partial`)
+/// or complete. A partial cache is restored at startup but does not skip the
+/// scan, so the channels that were busy are retried on the next boot.
+pub fn write_service_cache_with_partial(
+    config_dir: &Path,
+    fingerprint: &str,
+    table: &ServiceTable,
+    partial: bool,
+) -> Result<(), String> {
     let _guard = CACHE_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1058,6 +1076,7 @@ pub fn write_service_cache(
         version: SERVICE_CACHE_VERSION,
         fingerprint: fingerprint.to_owned(),
         generated_at: generated_at(),
+        partial,
         services: table.snapshot(),
     };
     let json = serde_json::to_vec(&cache)
@@ -1915,6 +1934,35 @@ mod tests {
 
         let restored = load_service_cache(dir.path());
         assert_eq!(restored.snapshot(), table.snapshot());
+    }
+
+    #[test]
+    fn a_partial_flag_round_trips_and_absent_means_complete() {
+        let (dir, table) = cache_fixture();
+        write_service_cache_with_partial(dir.path(), "abc123", &table, true)
+            .expect("write partial cache");
+        let cache = read_service_cache(dir.path())
+            .expect("read cache")
+            .expect("present");
+        assert!(cache.partial);
+
+        // A file written before the field existed is a complete cache.
+        std::fs::write(
+            dir.path().join(SERVICE_CACHE_FILE),
+            "{\"version\":1,\"fingerprint\":\"abc123\",\"generated_at\":\"x\",\"services\":[]}",
+        )
+        .expect("write old cache");
+        let cache = read_service_cache(dir.path())
+            .expect("read cache")
+            .expect("present");
+        assert!(!cache.partial);
+
+        // The plain writer always marks the snapshot complete.
+        write_service_cache(dir.path(), "abc123", &table).expect("write cache");
+        let cache = read_service_cache(dir.path())
+            .expect("read cache")
+            .expect("present");
+        assert!(!cache.partial);
     }
 
     #[test]

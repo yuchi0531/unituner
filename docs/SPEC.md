@@ -386,8 +386,8 @@ mirakc-BS4K の `channels[].routes` 互換。`routes` を持つチャンネル�
   | 内部結果 | 進捗テキスト | 意味 | 起動時スキャンの再試行 |
   |---|---|---|---|
   | `Services` | `-> N services found.` | PAT/PMT/SDT/NIT からサービスを取得 | なし（完了） |
-  | `Busy` | `skipped (tuner busy)` | 全チューナーが使用中（または decode mode 衝突） | **する**（30→60→120→240→300 秒の backoff） |
-  | `Preempted` | `skipped (preempted by a user request)` | 利用者の要求（priority ≥ 0）がチューナーを奪った | **する**（busy と同じ backoff） |
+  | `Busy` | `skipped (tuner busy)` | 全チューナーが使用中（または decode mode 衝突） | **する**（30→60→120→240→300 秒の backoff、最大 `STARTUP_RETRY_LIMIT`=10 回） |
+  | `Preempted` | `skipped (preempted by a user request)` | 利用者の要求（priority ≥ 0）がチューナーを奪った | **する**（busy と同じ backoff・上限） |
   | `NoTuner` | `skipped (no tuner for type <type>)` | その type をサポートする有効チューナーが無い（設定不備） | **しない**（待っても状態は変わらず spin するだけ） |
   | `TunerFailed` | `tuner failed to start: <短い理由>` | チューナーコマンドの spawn 失敗、最初のデータ前に終了、または予算内に ready にならなかった（acquire タイムアウト） | **しない**（壊れたコマンドを繰り返すだけ） |
   | `NoSignal` | `no signal` | セッションを取得でき、期限までに使用可能な SI が無かった | しない |
@@ -428,6 +428,7 @@ mirakc-BS4K の `channels[].routes` 互換。`routes` を持つチャンネル�
 - **早期終了**: 探索と起動時スキャンは、1 チャンネルにつき PAT + PMT + 完全な SDT-actual + NIT-actual が揃った時点でそのチャンネルの読み取りを打ち切る。SDT-actual の完了だけでは打ち切らない（NIT-actual が未着のまま終わると network id が SDT の `original_network_id` に落ちるため）。SDT 完了後は `SI_GRACE_AFTER_SDT`（1.5 秒）だけ残りのコアテーブルを待つ（実測で PAT は約 100 ms、PMT/SDT は約 200〜500 ms、NIT-actual は約 0.4〜0.8 秒で繰り返す。700 ms では NIT の 1 周期を取りこぼしうるため 1.5 秒とする）。猶予内に NIT-actual が来なければ SDT の `original_network_id` を使う。1 チャンネルが `scan_channel_timeout_secs`（既定 60 秒）の予算を最後まで使うことはない。
 - **並列度**: その type の**有効チューナー数**（`tuner_count_for`）を上限に並列でスキャンする。1 台なら従来どおり直列、N 台なら 1 パスが概ね「チャンネル数 / N」の時間で終わる。結果は設定順に畳み込むため、進捗テキストと再試行キューは完了順に依存しない。
 - 起動時スキャンのパスでは、busy / 奪取（preempted）のチャンネルは他のチャンネルを塞がず再試行キューへ回る。奪取されたチャンネルでも、部分受信の SDT から得られたサービスは捨てずに反映する。
+- **再試行の上限**: 再試行パスが `STARTUP_RETRY_LIMIT`（10 回）に達したら、partial キャッシュ（`partial: true`）を書いて諦め、`startup scan giving up` を info で出して終了する。録画などが長時間チューナーを占有しても再試行を無限に続けない。`partial: true` のキャッシュは次回起動で復元されるがスキップはされず、スキャンが続行する（§8.2）。
 
 #### 使用例（curl）
 
@@ -458,17 +459,19 @@ Found 1 channels for 13
 - スキャン結果は `config_dir/services.json` に永続化する。起動時はこのキャッシュを読み、`/api/services` とサービスストリームが直ちに使える状態にする。
 - スキーマ:
   ```json
-  {"version":1,"fingerprint":"<hex>","generated_at":"2026-11-09T12:34:56.789Z","services":[ ... ]}
+  {"version":1,"fingerprint":"<hex>","generated_at":"2026-11-09T12:34:56.789Z","partial":false,"services":[ ... ]}
   ```
   - `version`: 現在 `1`。未知のバージョンは無視してスキャンし、成功後に上書きする。
   - `fingerprint`: 後述の設定フィンガープリント（FNV-1a 64 の 16 桁 hex）。
   - `generated_at`: RFC3339 UTC（ミリ秒精度）。
+  - `partial`: 再試行が残ったまま書いたスナップショットか（初期値 `false`。旧ファイルに無ければ `false` 扱い）。`true` のキャッシュは起動時に復元してスキャンを続行する（§8.2「起動時」）。
   - `services`: `ServiceRecord` の配列（`network_id` / `tsid` / `service_id` / `service_type` / `name` / `remote_control_key_id` / `channel` / `pmt_pid` / `has_logo_data`）。順序は `ServiceTable::snapshot()`（network → tsid → service id → channel）で安定。
 - **無期限**: キャッシュは時間で失効しない。フィンガープリントが変わったとき、または手動 Re-scan が成功したときだけ置き換わる。放送再編でサービス名/SID だけが変わった場合は、設定が同じならキャッシュはそのまま使われ、Re-scan が必須。
 - **フィンガープリント**: 有効（`disabled` でない）`channels.yml` エントリだけを対象に、`(type, channel)` でソートした各エントリの `type` / `channel` / `extra-args` / `routes`（route ごとの `tuner`・`channel` 上書き・`extra-args` 上書きを含む）を、長さプレフィックス付きで連結した文字列を FNV-1a 64 でハッシュする。スキーマ定数 `"unituner-services-v1"` も入力に含む。`DefaultHasher` / `RandomState` は Rust バージョン間で安定でないため使わない。`disabled` エントリと `tuners.yml` は含めない（Tuner 定義ではなく放送の性質で決まるため）。チャンネルの追加・削除・disable・`routes` / `extra-args` 変更で自動的に再スキャンされる。
-- **起動時**: `services.json` が読め、`version == 1` かつフィンガープリントが一致すれば、チューナーを一切起動せずにキャッシュを復元して終了する（`startup scan skipped: service cache is valid`）。`services: []` も「その設定にはスキャン対象が無い」という有効な結果として受理する。ファイル欠落・破損・バージョン不一致・フィンガープリント不一致は warn して通常のスキャンにフォールバックし、完了後に上書きする。
+- **起動時**: `services.json` が読め、`version == 1` かつフィンガープリントが一致し、かつ `partial == false` なら、チューナーを一切起動せずにキャッシュを復元して終了する（`startup scan skipped: service cache is valid`）。`services: []` も「その設定にはスキャン対象が無い」という有効な結果として受理する。`partial == true` のキャッシュは復元するがスキャンを続行する（`startup scan: partial service cache restored, scanning continues`）: 再試行が残ったまま書かれたキャッシュなので、busy だったチャンネルにもう一度チャンスを与える。復元したレコードは upsert のみで消えず、未スキャンのチャンネルだけが追加される。ファイル欠落・破損・バージョン不一致・フィンガープリント不一致は warn して通常のスキャンにフォールバックし、完了後に上書きする。
 - **書き込み**: `services.json.tmp` → `fsync` → `rename`。Unix では `0600` で作成し、既存ファイルのモードは保持する。部分的 JSON は残らない。書き込み失敗は警告のみで、メモリ上のサービス表は有効なまま。
-- **起動時スキャンの永続化**: 最初のパスで 1 件以上見つかった、または再試行対象が残らず **`NoTuner` / `TunerFailed` / `Failed` が無い**（全チャンネルが成功または無信号）場合にキャッシュを書く。以後の再試行パスは、表が実際に変わったときだけ書き換える。全チャンネルが busy の初回パスや、チューナーが 1 台も起動できなかった初回パスでは、空のキャッシュを「有効」として残さないよう書き込まない（次回起動時に再プローブする）。キャッシュが書かれた後の再起動では busy チャンネルの再試行は行われない（無期限キャッシュの仕様）。
+- **起動時スキャンの永続化**: 最初のパスで 1 件以上見つかった、または再試行対象が残らず **`NoTuner` / `TunerFailed` / `Failed` が無い**（全チャンネルが成功または無信号）場合にキャッシュを書く。再試行が残っているときは `partial: true` で書き、`retry.is_empty()` で書き直すときは `partial: false` で上書きする。以後の再試行パスは、表が実際に変わったときだけ書き換える。全チャンネルが busy の初回パスや、チューナーが 1 台も起動できなかった初回パスでは、空のキャッシュを「有効」として残さないよう書き込まない（次回起動時に再プローブする）。`partial: false` のキャッシュが書かれた後の再起動では busy チャンネルの再試行は行われない（無期限キャッシュの仕様）。`partial: true` なら次回起動で再試行する。
+- **再試行の上限**: busy / 奪取の再試行は 30→60→120→240→300 秒（上限）の backoff で行うが、再試行パスが `STARTUP_RETRY_LIMIT`（10 回）に達したら partial キャッシュ（`partial: true`）を書いて諦め、`startup scan giving up` を info で出して終了する。録画が長時間チューナーを占有しても、無限に再試行して書き込みを止め続けない。手動 Re-scan（`POST /webui/api/services/scan`）は 1 パスのみで、`partial: false` で書き直す。
 - **手動 Re-scan** (`POST /webui/api/services/scan`):
   - 他の webui mutation と同じ CSRF / Host / JSON Content-Type ガードを通る。
   - 共有 `scan_lock`（`PUT /api/config/channels/scan` と同一）を取得する。実行中なら **409** `{"code":409,"reason":"Already Scanning"}`。
