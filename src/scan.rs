@@ -2188,6 +2188,13 @@ pub async fn startup_scan_with(
 ) {
     let fingerprint = service_fingerprint(&config.channels);
     let table = manager.services();
+    // The number of services a healthy cache holds, read from `services.json`
+    // *before* this scan overwrites it (target 0 when there is no usable
+    // cache, i.e. a first boot). A partial snapshot that shrinks the cache by
+    // more than half is rejected (see [`shrinks_healthy_cache`]): an EPG
+    // grabber holding the tuners for a few minutes must not replace a full
+    // cache with the handful of channels this boot managed to scan.
+    let existing_services = cached_service_count(&config_dir, &fingerprint);
 
     match read_service_cache(&config_dir) {
         Ok(Some(cache))
@@ -2312,6 +2319,19 @@ pub async fn startup_scan_with(
             summary.found > 0 || (retry.is_empty() && summary.hard_failures == 0)
         };
         let mut wrote_this_pass = false;
+        // One place decides whether a write is allowed to touch the file, so a
+        // partial snapshot can never eat a healthy cache (see
+        // [`shrinks_healthy_cache`]).
+        let reject_partial = shrinks_healthy_cache(partial, table.len(), existing_services);
+        if reject_partial {
+            tracing::warn!(
+                existing = existing_services,
+                services = table.len(),
+                pass,
+                "startup scan: partial result is far smaller than the existing service cache, keeping it"
+            );
+        }
+        let should_write = should_write && !reject_partial;
         if should_write {
             // Drop records of channels that are no longer enabled. Busy or
             // no-signal channels are still enabled, so their records survive.
@@ -2345,13 +2365,23 @@ pub async fn startup_scan_with(
             // A tuner held for hours keeps these channels busy: stop retrying
             // and leave the partial cache for the next boot. A snapshot just
             // written above already says `partial: true`; writing it again
-            // would be the same contents and a second retain.
-            if !wrote_this_pass && !(table.is_empty() && summary.hard_failures > 0) {
-                retain_enabled_channels(table, &config);
-                if let Err(error) =
-                    write_service_cache_with_partial(&config_dir, &fingerprint, table, true)
-                {
-                    tracing::warn!(%error, "failed to write services.json");
+            // would be the same contents and a second retain. Giving up must
+            // not replace a healthy cache with a shrunken one either, so the
+            // same guard as above applies.
+            if !wrote_this_pass {
+                if shrinks_healthy_cache(true, table.len(), existing_services) {
+                    tracing::warn!(
+                        existing = existing_services,
+                        services = table.len(),
+                        "startup scan: giving up keeps the existing service cache"
+                    );
+                } else if !(table.is_empty() && summary.hard_failures > 0) {
+                    retain_enabled_channels(table, &config);
+                    if let Err(error) =
+                        write_service_cache_with_partial(&config_dir, &fingerprint, table, true)
+                    {
+                        tracing::warn!(%error, "failed to write services.json");
+                    }
                 }
             }
             tracing::info!(
@@ -2383,6 +2413,38 @@ pub async fn startup_scan_with(
                 }
             }
         }
+    }
+}
+
+/// Rejects a *partial* snapshot that would shrink a healthy cache far below
+/// what it held, so a boot that only reached a handful of channels (busy
+/// tuners held by an EPG grabber, a failed tuner) cannot replace the full
+/// `services.json` of a previous boot.
+///
+/// `existing` is how many services the cache held before this scan (0 when
+/// there is no usable cache, i.e. a first boot). A **partial** snapshot is
+/// refused when it keeps less than half of it; a **complete** snapshot
+/// (`partial: false`: `retry.is_empty()`, so every channel was really scanned)
+/// is always accepted, because a config that lost services must be able to
+/// shrink the cache.
+fn shrinks_healthy_cache(partial: bool, services: usize, existing: usize) -> bool {
+    partial && services * 2 < existing
+}
+
+/// Number of services a usable `services.json` currently holds, or 0 when
+/// there is no cache (a first boot), it is unreadable, or it belongs to a
+/// different schema version / channel fingerprint. Those cases are a fresh
+/// scan and must be allowed to write, so they all collapse to "no cache".
+fn cached_service_count(config_dir: &std::path::Path, fingerprint: &str) -> usize {
+    match read_service_cache(config_dir) {
+        Ok(Some(cache))
+            if cache.version == SERVICE_CACHE_VERSION && cache.fingerprint == fingerprint =>
+        {
+            cache.services.len()
+        }
+        // A different fingerprint describes another channel list: its count
+        // says nothing about what this scan should produce.
+        _ => 0,
     }
 }
 

@@ -440,7 +440,7 @@ Found 1 channels for 24
 - busy / 奪取の再試行は最大 `STARTUP_RETRY_LIMIT`（10 回）で打ち切り、partial キャッシュ（`partial: true`）を書いて `startup scan giving up` を info で出して終了する（ログには手動 Re-scan `POST /webui/api/services/scan` を促す文言を含める。シャットダウン時はそのパスでキャッシュを書かずに停止する）。このキャッシュは次回起動で復元されるがスキップされず、スキャンが続行する。
 - 1 パスで 1 チャンネル以上を試し、そのすべてが `NoTuner` / `TunerFailed` / `Failed` だった場合は、そのパスの終わりに `every channel failed to start its tuner; check tuners.yml (command/device path)` を 1 回 warn する（一部だけの失敗や 0 チャンネルでは出さない）。
 - チューナーが 1 台も起動できなかった初回パスでは、空の `services.json` を「有効なキャッシュ」として書かない（次回起動時に再プローブする）。
-- 最初のパスで 1 件以上見つかった、または再試行対象が残らない場合に `services.json` を書く。再試行が残っているときは `partial: true` で書き、`retry.is_empty()` で書き直すときは `partial: false` で上書きする（表が変わらなくても、最後の書き込みが `partial: true` なら書き直す）。以後の再試行パスは表が変わったときだけ更新する。全チャンネル busy の初回パスでは空キャッシュを書かない。
+- 最初のパスで 1 件以上見つかった、または再試行対象が残らない場合に `services.json` を書く。ただし partial なスナップショットが既存 `services.json` の件数の半分未満しか持たないときは書き込まず、既存キャッシュを保持して warn する（EPG 収集などでチューナーが busy のまま少数チャンネルしか取れなかった起動が、前回の正常キャッシュを壊さないように）。既存キャッシュが無い初回起動では従来どおり partial を書く。再試行が残っているときは `partial: true` で書き、`retry.is_empty()` で書き直すときは `partial: false` で上書きする（表が変わらなくても、最後の書き込みが `partial: true` なら書き直す）。以後の再試行パスは表が変わったときだけ更新する。全チャンネル busy の初回パスでは空キャッシュを書かない。
 - サービス表は削除しないため、失敗したチャンネルは前回の内容を保持する（ただし起動時の完了パス後、設定から消えたチャンネルのレコードは落とす）。
 - サーバのシャットダウン時に停止する。
 
