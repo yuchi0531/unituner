@@ -9,7 +9,8 @@
 //! # What passes
 //!
 //! * PID `0x0000` (PAT), rewritten to a single programme (see below).
-//! * PID `0x0001` (CAT), `0x0010` (NIT) and `0x0011` (SDT/BAT), byte-identical.
+//! * PID `0x0001` (CAT), `0x0010` (NIT), `0x0011` (SDT/BAT) and `0x0029`
+//!   (CDT, logo transmission), byte-identical.
 //! * PID `0x0012` (EIT) only when [`ServiceFilterOptions::keep_eit`] is set,
 //!   byte-identical and unscoped (all services' EIT, including EIT-other).
 //! * The target programme's PMT, whose PID is learned from the PAT.
@@ -92,12 +93,14 @@ const CAT_PID: u16 = 0x0001;
 const NIT_PID: u16 = 0x0010;
 /// Service Description Table / Bouquet Association Table PID.
 const SDT_PID: u16 = 0x0011;
+/// Common Data Table PID, carrying the broadcaster's logo (CDT).
+const CDT_PID: u16 = 0x0029;
 /// Event Information Table PID. Dropped unless
 /// [`ServiceFilterOptions::keep_eit`] is set.
 const EIT_PID: u16 = 0x0012;
 
 /// PIDs forwarded regardless of the PAT/PMT contents.
-const FIXED_PIDS: [u16; 4] = [PAT_PID, CAT_PID, NIT_PID, SDT_PID];
+const FIXED_PIDS: [u16; 5] = [PAT_PID, CAT_PID, NIT_PID, SDT_PID, CDT_PID];
 
 /// Largest legal `section_length` plus the 3-byte section header.
 const MAX_SECTION_LEN: usize = 4096;

@@ -11,7 +11,8 @@
 - 配置: `~/projects/unituner`（GitHub リポジトリは作らない）。
 - 役割: recpt1 系チューナー（外部コマンド）の共有・排他制御と、mirakurun 互換 API の最小サブセット配信。
 - **設計原則: 標準仕様にのみ対応する。** 本体が実装するのは MPEG-2 TS（188 バイト。204 はパリティを落として受ける）、ARIB STD-B10 の SI、ARIB STD-B24 の文字、mirakurun 互換 API のサブセットだけ。特殊ケース（192 バイトフレーミング、TLV/MMT、ベンダー固有のスクランブル/リマックス等）は pipeline の外部コマンド・設定・別ツールで吸収する。ベンダー名・機種名で分岐するコードを本体に足さない（[POLICY.md](POLICY.md)）。
-- 扱わないもの: MMT/TLV の内部処理、EPG、ロゴ (CDT)、B-CAS/B25/C-CAS の内蔵デコード、録画/タイムシフト、HDHR/xmltv、websocket、永続化 DB、hot reload。
+- 扱わないもの: MMT/TLV の内部処理、EPG、ロゴ (CDT) の解釈、B-CAS/B25/C-CAS の内蔵デコード、録画/タイムシフト、HDHR/xmltv、websocket、永続化 DB、hot reload。
+  - CDT (PID `0x0029`) は service stream でも固定 PID として**そのまま透過**する（ロゴの解釈・抽出は unituner の責務ではなく、受け取った側の仕事）。`hasLogoData` は従来どおり `false` を返す。
   - TLV は必ず pipeline 内の外部コマンドで TS 変換されてから内蔵コードに来る前提。内蔵処理は MPEG-TS のみ。
 - TS 変換・デスクランブルは全てユーザー定義 pipeline の外部コマンドに委譲する（デスクランブルは外部 B25 デコーダ、例: `arib-b25-stream-test`）。パイプライン通過後の TS だけをサービス検出・フィルタ・配信に使う。
 

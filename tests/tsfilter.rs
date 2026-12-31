@@ -255,6 +255,33 @@ fn passes_only_the_target_programme_and_fixed_pids() {
     assert_eq!(filter.missing_service_sections, 0);
 }
 
+#[test]
+fn passes_the_cdt_logo_pid_through() {
+    // ARIB STD-B10 CDT (PID 0x29): a single-section table on the fixed PID.
+    let cdt_pid: u16 = 0x0029;
+    let cdt = section(0xC8, 0x0001, 0, &[0x01, 0x00, 0x00, 0x02, 0xAB, 0xCD]);
+    let mut stream = multiplex(&three_program_pat());
+    stream.extend_from_slice(&section_packets(cdt_pid, &cdt, 0));
+
+    let mut filter = ServiceFilter::new(TARGET);
+    let out = filter.push(&stream);
+    let out_pids = pids(&out);
+    assert!(
+        out_pids.contains(&cdt_pid),
+        "CDT PID {cdt_pid:#06x} must survive the service filter: {out_pids:#x?}"
+    );
+    // The fixed PID is forwarded unchanged; the section is not reconstructed.
+    let payload: Vec<u8> = out
+        .chunks_exact(TS_PACKET_SIZE)
+        .filter(|p| ((u16::from(p[1] & 0x1F) << 8) | u16::from(p[2])) == cdt_pid)
+        .flat_map(|p| p[4..].to_vec())
+        .collect();
+    assert!(
+        payload.windows(cdt.len()).any(|w| w == cdt),
+        "the CDT section must pass through unchanged"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 2. Rewritten PAT contents
 // ---------------------------------------------------------------------------

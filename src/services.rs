@@ -177,8 +177,10 @@ pub struct ServiceRecord {
     /// PID of the service's PMT, once a PAT has been seen.
     #[serde(default)]
     pub pmt_pid: Option<u16>,
-    /// Whether logo (CDT) data is available. Always `false`: SPEC §1 excludes
-    /// logo handling, and §9 reports `hasLogoData: false`.
+    /// Whether logo (CDT) data is available. Always `false`: SPEC §1 leaves
+    /// logo interpretation to the consumer (the CDT PID `0x0029` is passed
+    /// through the service stream untouched, but unituner does not parse it),
+    /// and §9 reports `hasLogoData: false`.
     #[serde(default)]
     pub has_logo_data: bool,
 }
