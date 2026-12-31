@@ -289,7 +289,7 @@ fn tuners(gr: &str, dead: &str) -> String {
 
 /// Captures the warning messages emitted through the scoped tracing subscriber.
 ///
-/// The startup scan runs on the test's current-thread runtime, so a
+/// `#[tokio::test]` runs each test on its own current-thread runtime, so the
 /// thread-local default subscriber sees its events without touching the global
 /// dispatcher.
 #[derive(Clone, Default)]
@@ -1754,4 +1754,14 @@ async fn the_startup_scan_gives_up_after_the_retry_limit_and_keeps_a_partial_cac
 
     drop(viewer);
     manager.shutdown().await;
+}
+
+#[test]
+fn the_giving_up_message_points_at_a_manual_rescan() {
+    let message = unituner::scan::GIVING_UP_MESSAGE;
+    assert!(message.contains("startup scan giving up"), "{message}");
+    assert!(
+        message.contains("POST /webui/api/services/scan"),
+        "the give-up log must point at the manual Re-scan: {message}"
+    );
 }

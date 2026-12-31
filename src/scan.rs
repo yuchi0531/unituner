@@ -2263,6 +2263,7 @@ pub async fn startup_scan_with(
             tracing::info!(pass, "startup scan stopped");
             return;
         }
+        wait_for_scan_tuner(&manager, &pending, &mut shutdown).await;
         let before = table.snapshot();
         let (summary, retry) = scan_pass(&manager, &config, &pending, &mut shutdown).await;
         tracing::info!(
@@ -2357,12 +2358,13 @@ pub async fn startup_scan_with(
                 pass,
                 retries = retries_done,
                 pending = pending.len(),
-                "startup scan giving up"
+                "{}",
+                GIVING_UP_MESSAGE
             );
             return;
         }
 
-        pending = retry;
+        pending = order_retry_queue(retry);
         pass += 1;
         retries_done += 1;
         let delay = delay_for(pass - 1);
@@ -2593,7 +2595,7 @@ async fn scan_pass(
     config: &Config,
     pending: &[StartupChannel],
     shutdown: &mut watch::Receiver<bool>,
-) -> (PassSummary, Vec<StartupChannel>) {
+) -> (PassSummary, Vec<(StartupChannel, bool)>) {
     // One semaphore per type, sized by that type's tuner count.
     let mut permits: HashMap<String, Arc<tokio::sync::Semaphore>> = HashMap::new();
     for channel in pending {
@@ -2669,6 +2671,7 @@ async fn scan_pass(
         };
         summary.attempted += 1;
         let should_retry = retries(&outcome);
+        let busy = matches!(&outcome, ChannelOutcome::Busy);
         let preempted = matches!(&outcome, ChannelOutcome::Preempted);
         match outcome {
             ChannelOutcome::Busy | ChannelOutcome::Preempted => {
@@ -2722,10 +2725,66 @@ async fn scan_pass(
             }
         }
         if should_retry {
-            retry.push(channel.clone());
+            retry.push((channel.clone(), busy));
         }
     }
     (summary, retry)
+}
+
+/// Orders the retry queue so channels whose previous pass was `Busy` are
+/// retried first, followed by the `Preempted` ones (SPEC §8).
+fn order_retry_queue(retry: Vec<(StartupChannel, bool)>) -> Vec<StartupChannel> {
+    let (busy, preempted): (Vec<_>, Vec<_>) = retry.into_iter().partition(|(_, busy)| *busy);
+    busy.into_iter()
+        .chain(preempted)
+        .map(|(channel, _)| channel)
+        .collect()
+}
+
+/// Log message emitted when the startup scan stops retrying after
+/// [`STARTUP_RETRY_LIMIT`] passes (SPEC §8).
+pub const GIVING_UP_MESSAGE: &str = "startup scan giving up; run a manual \
+    Re-scan (POST /webui/api/services/scan) to retry the remaining channels";
+
+/// Short wait inserted before a startup-scan pass when every tuner a pending
+/// channel type could use is held (SPEC §8).
+const SCAN_PRECHECK_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether every enabled tuner of at least one pending channel type is in use.
+fn pending_tuner_busy(manager: &SessionManager, pending: &[StartupChannel]) -> bool {
+    let tuners = manager.tuners_snapshot();
+    pending.iter().any(|channel| {
+        let mut any = false;
+        let mut free = false;
+        for tuner in &tuners {
+            if tuner.is_available && tuner.types.iter().any(|kind| kind == &channel.type_name) {
+                any = true;
+                if tuner.is_free {
+                    free = true;
+                }
+            }
+        }
+        any && !free
+    })
+}
+
+/// Waits up to [`SCAN_PRECHECK_WAIT`] once before a pass while all tuners of a
+/// pending type are busy, honouring shutdown. The normal acquire logic (and
+/// its scan priority) is unchanged: this only gives an in-flight user session
+/// a short chance to end.
+async fn wait_for_scan_tuner(
+    manager: &SessionManager,
+    pending: &[StartupChannel],
+    shutdown: &mut watch::Receiver<bool>,
+) {
+    if !pending_tuner_busy(manager, pending) {
+        return;
+    }
+    tracing::debug!("startup scan waiting for a free tuner before the pass");
+    tokio::select! {
+        _ = tokio::time::sleep(SCAN_PRECHECK_WAIT) => {}
+        _ = shutdown_fired(shutdown) => {}
+    }
 }
 
 /// Upserts the services of one channel, returning how many records were
@@ -3727,6 +3786,25 @@ mod tests {
 
         assert_eq!(sink.found[0].network_id, 3);
         assert_eq!(sink.found[0].remote_control_key_id, None);
+    }
+
+    #[test]
+    fn retry_queue_puts_busy_channels_first() {
+        let channel = |name: &str| StartupChannel {
+            type_name: "GR".to_string(),
+            channel: name.to_string(),
+        };
+        let retry = vec![
+            (channel("A"), false),
+            (channel("B"), true),
+            (channel("C"), false),
+            (channel("D"), true),
+        ];
+        let ordered: Vec<String> = order_retry_queue(retry)
+            .into_iter()
+            .map(|channel| channel.channel)
+            .collect();
+        assert_eq!(ordered, vec!["B", "D", "A", "C"]);
     }
 
     #[test]

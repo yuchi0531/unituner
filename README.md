@@ -432,9 +432,10 @@ Found 1 channels for 24
 
 - 優先度 `-1000` で動くため、利用者のセッションを奪取しない。busy なチューナーはスキップする。
 - 有効なチューナーが複数ある type では、その台数を上限に並列でスキャンする（1 台なら従来どおり直列）。busy / 奪取されたチャンネルはそのパスを塞がず、再試行キューに回る。
+- 再試行では、直前のパスが `Busy` だったチャンネルを `Preempted` より先に並べる。パス開始前に pending な type の有効チューナーがすべて使用中なら、最大 1 秒だけ空きを待ってからパスを実行する（パスごとに 1 回）。
 - PAT・PMT・SDT-actual・NIT-actual が揃ったチャンネルは、`scan_channel_timeout_secs`（既定 60 秒）の予算を待たずに終了する（SPEC §8.1）。
 - busy / 利用者に奪取されたチャンネルだけを 30 秒 → 60 秒 → 120 秒 → 240 秒 → 300 秒（上限）の backoff で再試行する。無信号・チューナー不在（`no tuner for type`）・起動失敗（`tuner failed to start`）は再試行しない（待っても状態が変わらず spin するだけ）。
-- busy / 奪取の再試行は最大 `STARTUP_RETRY_LIMIT`（10 回）で打ち切り、partial キャッシュ（`partial: true`）を書いて `startup scan giving up` を info で出して終了する（シャットダウン時はそのパスでキャッシュを書かずに停止する）。このキャッシュは次回起動で復元されるがスキップされず、スキャンが続行する。
+- busy / 奪取の再試行は最大 `STARTUP_RETRY_LIMIT`（10 回）で打ち切り、partial キャッシュ（`partial: true`）を書いて `startup scan giving up` を info で出して終了する（ログには手動 Re-scan `POST /webui/api/services/scan` を促す文言を含める。シャットダウン時はそのパスでキャッシュを書かずに停止する）。このキャッシュは次回起動で復元されるがスキップされず、スキャンが続行する。
 - 1 パスで 1 チャンネル以上を試し、そのすべてが `NoTuner` / `TunerFailed` / `Failed` だった場合は、そのパスの終わりに `every channel failed to start its tuner; check tuners.yml (command/device path)` を 1 回 warn する（一部だけの失敗や 0 チャンネルでは出さない）。
 - チューナーが 1 台も起動できなかった初回パスでは、空の `services.json` を「有効なキャッシュ」として書かない（次回起動時に再プローブする）。
 - 最初のパスで 1 件以上見つかった、または再試行対象が残らない場合に `services.json` を書く。再試行が残っているときは `partial: true` で書き、`retry.is_empty()` で書き直すときは `partial: false` で上書きする（表が変わらなくても、最後の書き込みが `partial: true` なら書き直す）。以後の再試行パスは表が変わったときだけ更新する。全チャンネル busy の初回パスでは空キャッシュを書かない。
